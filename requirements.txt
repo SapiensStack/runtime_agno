@@ -1,0 +1,16 @@
+agno[os]==2.9.0
+sqlalchemy[asyncio]>=2.0.0
+openlit>=1.33.0
+anthropic==0.100.0
+ddgs==9.14.2
+psycopg[binary]==3.3.3
+fastapi==0.136.1
+uvicorn[standard]==0.46.0
+httpx==0.28.1
+websockets==16.0
+mcp==1.30.0
+requests==2.34.2
+openai==2.38.0
+sabio-client-sdk==0.2.4
+googlemaps>=4.10.0
+google-maps-places>=0.1.16

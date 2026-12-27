@@ -1,0 +1,10 @@
+*.db
+__pycache__/
+.venv/
+*.pyc
+*.b64
+.env
+.env.*
+!.env.example
+.deps/root/*
+!.deps/root/.gitkeep

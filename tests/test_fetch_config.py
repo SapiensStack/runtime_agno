@@ -1,0 +1,208 @@
+"""
+test_fetch_config.py — runtime toolkit 加载逻辑测试
+"""
+from __future__ import annotations
+
+import sys
+import types
+from unittest.mock import MagicMock
+
+import pytest
+
+from startup.fetch_config import (
+    AgnoSupport,
+    McpSupport,
+    ToolkitEntry,
+    ToolFunction,
+    _build_mcp_tool,
+    _env_to_headers,
+    _load_agno_toolkit,
+    _resolve_mcp_env,
+)
+
+
+def test_resolve_mcp_env_uses_server_preset(monkeypatch):
+    """服务端预设变量参与 dynamic 解析，本地 Agent 身份变量仍优先。"""
+    monkeypatch.setenv("AGNO_TEAMCHAT_AGENT_ID", "local-agent")
+    support = McpSupport(
+        server_id="server-mcp",
+        version="1",
+        transport="streamable-http",
+        url="https://mcp.example.com",
+        command="",
+        env_vars=[
+            {"key": "Authorization", "dynamic": "PLANE.PAT"},
+            {"key": "X-Agent", "dynamic": "AGENT_ID"},
+        ],
+    )
+
+    assert _resolve_mcp_env(support, {"PLANE.PAT": "plane-token", "AGENT_ID": "server-agent"}) == {
+        "Authorization": "plane-token",
+        "X-Agent": "local-agent",
+    }
+
+
+def test_load_agno_toolkit_prefers_saved_enable_constructor_params(monkeypatch):
+    """constructor_param_values 中的 enable_* 优先，缺失项由自动推断补齐。"""
+
+    class CodingTools:
+        DEFAULT_ALLOWED_COMMANDS = ["ls"]
+
+        def __init__(
+            self,
+            enable_ls: bool = True,
+            enable_run_shell_command: bool = True,
+            allowed_commands: list[str] | None = None,
+            add_instructions: bool = False,
+            include_tools: list[str] | None = None,
+        ):
+            self.enable_ls = enable_ls
+            self.enable_run_shell_command = enable_run_shell_command
+            self.allowed_commands = allowed_commands
+            self.add_instructions = add_instructions
+            self.include_tools = include_tools
+
+    module = types.ModuleType("fake_agno_coding")
+    module.CodingTools = CodingTools
+    monkeypatch.setitem(sys.modules, "fake_agno_coding", module)
+
+    entry = ToolkitEntry(
+        source="agno",
+        toolkit_id="tk-coding",
+        toolkit_name="CodingTools",
+        functions=[
+            ToolFunction(name="ls", description=""),
+        ],
+        support=AgnoSupport(
+            image_name="",
+            image_tag="",
+            agno_version="",
+            module="fake_agno_coding",
+            class_name="CodingTools",
+            constructor_param_values={
+                "enable_ls": False,
+                "allowed_commands": ["pwd"],
+            },
+        ),
+    )
+
+    instance = _load_agno_toolkit(entry)
+
+    assert instance is not None
+    assert instance.enable_ls is False
+    assert instance.enable_run_shell_command is False
+    assert sorted(instance.allowed_commands) == ["ls", "pwd"]
+    assert instance.add_instructions is True
+    assert instance.include_tools == ["ls"]
+
+
+def test_load_agno_toolkit_infers_enable_params_missing_from_saved_config(monkeypatch):
+    """后台未配置的 enable_* 才使用 functions 推断值。"""
+
+    class WebSearchTools:
+        def __init__(
+            self,
+            enable_news: bool = True,
+            enable_search: bool = True,
+            add_instructions: bool = False,
+            include_tools: list[str] | None = None,
+        ):
+            self.enable_news = enable_news
+            self.enable_search = enable_search
+            self.add_instructions = add_instructions
+            self.include_tools = include_tools
+
+    module = types.ModuleType("fake_agno_websearch")
+    module.WebSearchTools = WebSearchTools
+    monkeypatch.setitem(sys.modules, "fake_agno_websearch", module)
+
+    entry = ToolkitEntry(
+        source="agno",
+        toolkit_id="tk-web",
+        toolkit_name="WebSearchTools",
+        functions=[
+            ToolFunction(name="news", description=""),
+        ],
+        support=AgnoSupport(
+            image_name="",
+            image_tag="",
+            agno_version="",
+            module="fake_agno_websearch",
+            class_name="WebSearchTools",
+            constructor_param_values={
+                "enable_search": True,
+            },
+        ),
+    )
+
+    instance = _load_agno_toolkit(entry)
+
+    assert instance is not None
+    assert instance.enable_news is True
+    assert instance.enable_search is True
+    assert instance.add_instructions is True
+    assert instance.include_tools == ["news"]
+
+
+@pytest.mark.parametrize("scheme", ["Basic", "basic", "bAsIc", "Bearer", "bearer", "bEaReR"])
+@pytest.mark.parametrize("header_name", ["Authorization", "authorization", "AUTHORIZATION"])
+def test_env_to_headers_preserves_authorization_scheme(scheme, header_name):
+    value = f"{scheme} Y2xpZW50OnNlY3JldA=="
+    assert _env_to_headers({header_name: f"  {value}  "}) == {"Authorization": value}
+
+
+def test_env_to_headers_does_not_duplicate_bearer_prefix():
+    """Authorization value 已含 Bearer 时不重复添加前缀。"""
+    assert _env_to_headers({"Authorization": "Bearer token"}) == {"Authorization": "Bearer token"}
+    assert _env_to_headers({"authorization": "token"}) == {"Authorization": "Bearer token"}
+
+
+def test_build_http_mcp_tool_uses_temporary_call_connections(monkeypatch):
+    """HTTP MCP 使用临时调用连接，避免跨任务退出 AnyIO context。"""
+    mock_mcp_tools = MagicMock()
+    monkeypatch.setattr("agent.source_mcp.SourceMCPTools", mock_mcp_tools)
+
+    entry = ToolkitEntry(
+        source="mcp",
+        toolkit_id="tk-mcp",
+        toolkit_name="teamchat",
+        functions=[ToolFunction(name="send_message", description="")],
+        support=McpSupport(
+            server_id="server-mcp",
+            version="1",
+            transport="streamable-http",
+            url="https://mcp.example.com",
+            command="",
+            env_vars=[],
+        ),
+    )
+
+    result = _build_mcp_tool(entry)
+
+    assert result is mock_mcp_tools.return_value
+    assert mock_mcp_tools.call_args.kwargs["refresh_connection"] is False
+
+
+def test_build_stdio_mcp_tool_keeps_persistent_connection(monkeypatch):
+    """stdio MCP 不启用仅适用于 HTTP 动态请求头的临时连接。"""
+    mock_mcp_tools = MagicMock()
+    monkeypatch.setattr("agent.source_mcp.SourceMCPTools", mock_mcp_tools)
+
+    entry = ToolkitEntry(
+        source="mcp",
+        toolkit_id="tk-mcp",
+        toolkit_name="local",
+        functions=[],
+        support=McpSupport(
+            server_id="server-mcp",
+            version="1",
+            transport="stdio",
+            url="",
+            command="python server.py",
+            env_vars=[],
+        ),
+    )
+
+    _build_mcp_tool(entry)
+
+    assert "refresh_connection" not in mock_mcp_tools.call_args.kwargs
