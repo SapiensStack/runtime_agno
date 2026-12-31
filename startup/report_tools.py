@@ -387,6 +387,9 @@ def _scan_toolkits() -> list[dict[str, Any]]:
 
                     functions: list[dict[str, str]] = []
                     for fn_name, fn_obj in cls.__dict__.items():
+                        # check_escape 是内部路径检查，公开方法反射会将它误报为工具。
+                        if cls_name == "LocalFileSystemTools" and fn_name == "check_escape":
+                            continue
                         if fn_name.startswith("_") or not callable(fn_obj):
                             continue
                         doc = inspect.getdoc(fn_obj)

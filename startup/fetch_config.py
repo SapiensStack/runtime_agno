@@ -118,6 +118,34 @@ class AgentRuntimeConfig:
 
 # ── 工具加载 ──────────────────────────────────────────────
 
+def _instantiate_toolkit(cls: type, kwargs: dict[str, Any]) -> Any:
+    """Agno 3.3.7 在注册前整批拒绝失效名单，只有能精确缩小名单时才重试一次。"""
+    names = kwargs.get("include_tools")
+    allowed = set(names or [])
+    excluded = set(kwargs.get("exclude_tools") or [])
+    try:
+        instance = cls(**kwargs)
+    except ValueError as exc:
+        prefix = "Included tool(s) not present in the toolkit: "
+        if not names or not str(exc).startswith(prefix):
+            raise
+        missing = set(str(exc).removeprefix(prefix).split(", "))
+        if not missing < allowed:
+            raise
+        logger.warning("%s 跳过当前不可用的函数 %s", cls.__name__, sorted(missing))
+        allowed -= missing
+        instance = cls(**{**kwargs, "include_tools": [n for n in names if n in allowed]})
+
+    if allowed or excluded:
+        # 异步注册表包含同步函数和异步实现，不能只检查 instance.functions。
+        registered = set(instance.get_async_functions())
+        if allowed and (not registered or not registered.issubset(allowed)):
+            raise ValueError("实际注册函数为空或超出授权范围")
+        if registered & excluded:
+            raise ValueError("实际注册函数中包含显式排除项")
+    return instance
+
+
 def _load_agno_toolkit(entry: ToolkitEntry) -> Any | None:
     """
     按 module + class_name 反射加载 agno Toolkit 实例。
@@ -143,67 +171,61 @@ def _load_agno_toolkit(entry: ToolkitEntry) -> Any | None:
         logger.warning(f"加载 toolkit {support.class_name} 失败：{e}")
         return None
 
-    # functions 列表：非空时限制只启用指定的 function，空时加载全部
-    fn_names = [f.name for f in entry.functions] if entry.functions else None
-    include_kwargs: dict[str, Any] = {"include_tools": fn_names} if fn_names else {}
-
-    # 检测 cls 有哪些 enable_* 参数（默认 False 的开关型参数）
-    sig = inspect.signature(cls.__init__)
-    all_enable_params = {k for k in sig.parameters if k.startswith("enable_")}
-
-    # 方案 A：按 fn_names 推断需要开启哪些 enable_*
-    # enable_xxx → function 名为 xxx（去掉 enable_ 前缀）
-    def _build_enable_kwargs(target_fns: list[str] | None) -> dict[str, Any]:
-        if not all_enable_params:
-            return {}
-        if not target_fns:
-            # 空选择沿用工具自身默认值，特别是 Agno 3 的 run_shell 需显式启用。
-            return {}
-        fn_set = set(target_fns)
-        # 必须显式传所有 enable_* 参数（包括 False），
-        # 否则默认值为 True 的参数（如 CodingTools 的 enable_read_file 等）会被偷偷启用
-        return {k: (k[len("enable_"):] in fn_set) for k in all_enable_params}
-
-    # 构造参数：前台配置优先；未配置的 enable_* 再由已选 functions 推断补齐。
-    extra_kwargs: dict[str, Any] = {}
-    if support.constructor_param_values:
-        extra_kwargs.update(support.constructor_param_values)
-
-        # CodingTools 特殊处理：允许在默认白名单基础上追加命令
-        if support.class_name == "CodingTools" and "allowed_commands" in extra_kwargs:
-            configured_cmds = extra_kwargs["allowed_commands"]
-            if isinstance(configured_cmds, list) and configured_cmds:
-                default_cmds = list(getattr(cls, "DEFAULT_ALLOWED_COMMANDS", []))
-                extra_kwargs["allowed_commands"] = list(set(default_cmds) | set(configured_cmds))
-            else:
-                extra_kwargs["allowed_commands"] = configured_cmds
-    # 所有的工具都加入到system prompt的说明指令里
-    extra_kwargs["add_instructions"] = True
-
-    def _try_instantiate(enable_kwargs: dict[str, Any]) -> Any:
-        effective_kwargs = {
-            **enable_kwargs,
-            **include_kwargs,
-            **extra_kwargs,
-        }
-        return cls(**effective_kwargs)
-
     try:
-        # 方案 A：只开启 fn_names 对应的 enable_*
-        instance = _try_instantiate(_build_enable_kwargs(fn_names))
-    except Exception as e:
-        if "not present in the toolkit" in str(e) and all_enable_params:
-            # 部分工具的注册名与 enable_* 后缀不同。保留白名单，回到原生默认值。
-            try:
-                instance = _try_instantiate({})
-            except Exception as e2:
-                logger.warning(f"加载 toolkit {support.class_name} 失败：{e2}")
-                return None
-        else:
-            logger.warning(f"加载 toolkit {support.class_name} 失败：{e}")
-            return None
+        kwargs = dict(support.constructor_param_values)
+        params = inspect.signature(cls.__init__).parameters
+        selected = list(dict.fromkeys(f.name for f in entry.functions))
+        # 原始空选择沿用 SDK 默认值。构造参数中的名单只能进一步收窄授权。
+        configured = kwargs.pop("include_tools", None)
+        if configured is not None:
+            if not isinstance(configured, list):
+                raise ValueError("include_tools 必须是列表")
+            selected = [n for n in selected if n in configured] if selected else list(configured)
+            if not selected:
+                raise ValueError("include_tools 与授权范围无交集")
 
-    logger.info(f"已加载 agno toolkit: {support.class_name} (module={support.module}, functions={fn_names or 'all'})")
+        # SDK 使用 all or enable_x，冲突时撤销 all，保留显式开关和逐项选择。
+        if kwargs.get("all") and any(k.startswith("enable_") and v is False for k, v in kwargs.items()):
+            logger.warning("%s 存在显式禁用项，忽略 all=True", support.class_name)
+            kwargs["all"] = False
+
+        if selected:
+            switches = {k.removeprefix("enable_"): k for k in params if k.startswith("enable_")}
+            if cls.__module__ == "agno.tools.sofya":
+                switches["extract_url_content"] = "enable_extract"
+                switches["search_web"] = "enable_search"
+
+            allowed = []
+            for name in selected:
+                switch = switches.get(name)
+                if switch and kwargs.get(switch) is False:
+                    logger.warning("%s 跳过已禁用的函数 %s", support.class_name, name)
+                    continue
+                # 构造参数里的 include_tools 只做过滤，不能单独开启默认禁用的函数。
+                if switch and entry.functions:
+                    kwargs.setdefault(switch, True)
+                allowed.append(name)
+            if not allowed:
+                raise ValueError("所选函数均不可用")
+            kwargs["include_tools"] = allowed
+
+        if support.class_name == "CodingTools":
+            commands = kwargs.get("allowed_commands")
+            if isinstance(commands, list) and commands:
+                defaults = getattr(cls, "DEFAULT_ALLOWED_COMMANDS", [])
+                kwargs["allowed_commands"] = list(dict.fromkeys([*defaults, *commands]))
+
+        # Workspace 等构造器不接受 add_instructions，避免向所有子类强塞参数。
+        if "add_instructions" in params:
+            kwargs.setdefault("add_instructions", True)
+        instance = _instantiate_toolkit(cls, kwargs)
+        if "add_instructions" not in kwargs and hasattr(instance, "add_instructions"):
+            instance.add_instructions = True
+    except Exception as e:
+        logger.warning(f"加载 toolkit {support.class_name} 失败：{e}")
+        return None
+
+    logger.info("已加载 agno toolkit: %s (module=%s)", support.class_name, support.module)
     return instance
 
 

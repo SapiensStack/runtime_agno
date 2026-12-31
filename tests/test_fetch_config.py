@@ -62,6 +62,9 @@ def test_load_agno_toolkit_prefers_saved_enable_constructor_params(monkeypatch):
             self.add_instructions = add_instructions
             self.include_tools = include_tools
 
+        def get_async_functions(self):
+            return dict.fromkeys(self.include_tools)
+
     module = types.ModuleType("fake_agno_coding")
     module.CodingTools = CodingTools
     monkeypatch.setitem(sys.modules, "fake_agno_coding", module)
@@ -72,6 +75,7 @@ def test_load_agno_toolkit_prefers_saved_enable_constructor_params(monkeypatch):
         toolkit_name="CodingTools",
         functions=[
             ToolFunction(name="ls", description=""),
+            ToolFunction(name="run_shell_command", description=""),
         ],
         support=AgnoSupport(
             image_name="",
@@ -90,10 +94,10 @@ def test_load_agno_toolkit_prefers_saved_enable_constructor_params(monkeypatch):
 
     assert instance is not None
     assert instance.enable_ls is False
-    assert instance.enable_run_shell_command is False
+    assert instance.enable_run_shell_command is True
     assert sorted(instance.allowed_commands) == ["ls", "pwd"]
     assert instance.add_instructions is True
-    assert instance.include_tools == ["ls"]
+    assert instance.include_tools == ["run_shell_command"]
 
 
 def test_load_agno_toolkit_infers_enable_params_missing_from_saved_config(monkeypatch):
@@ -111,6 +115,9 @@ def test_load_agno_toolkit_infers_enable_params_missing_from_saved_config(monkey
             self.enable_search = enable_search
             self.add_instructions = add_instructions
             self.include_tools = include_tools
+
+        def get_async_functions(self):
+            return dict.fromkeys(self.include_tools)
 
     module = types.ModuleType("fake_agno_websearch")
     module.WebSearchTools = WebSearchTools
@@ -225,6 +232,13 @@ async def test_v3_toolkit_discovery_and_explicit_permissions():
         f"/api/agent/runtime-config?runtime=agno&runtime_version=3.3.7&image_name={TC_IMAGE_NAME}&image_tag={TC_IMAGE_TAG}"
     )
     modules = {tool["name"]: tool["module"] for tool in report["toolkits"]}
+    for name in ("FileTools", "LocalFileSystemTools"):
+        tool = next(t for t in report["toolkits"] if t["name"] == name)
+        names = [fn["name"] for fn in tool["functions"]]
+        assert "read_file" in names and "check_escape" not in names
+        entry = ToolkitEntry("agno", "file", name, [ToolFunction(fn, "") for fn in names],
+                             AgnoSupport("", "", "3.3.7", modules[name], name))
+        assert set(_load_agno_toolkit(entry).functions) == set(names)
     assert modules["FileTools"] == "agno.tools.file.file"
     assert modules["KnowledgeManagementTools"] == "agno.tools.knowledge.management"
     entry = ToolkitEntry(
@@ -243,3 +257,81 @@ async def test_runtime_version_mismatch_stops_startup():
     http.get.side_effect = RuntimeError("RUNTIME_VERSION_MISMATCH")
     with pytest.raises(RuntimeMismatchError):
         await fetch_runtime_config(http, "3.3.7")
+
+
+@pytest.mark.parametrize(("selected", "params", "expected"), [
+    (["check_escape", "read_file", "delete_file"], {}, {"read_file", "delete_file"}),
+    (["check_escape", "read_file", "delete_file"], {"enable_delete_file": False}, {"read_file"}),
+    (["check_escape"], {}, set()),
+    (["delete_file"], {"enable_delete_file": False}, set()),
+    (["read_file"], {"enable_delete_file": True}, {"read_file"}),
+    ([], {}, None),
+])
+def test_file_tools_permissions(selected, params, expected):
+    from agno.tools.file import FileTools
+
+    entry = ToolkitEntry(
+        source="agno", toolkit_id="file", toolkit_name="FileTools",
+        functions=[ToolFunction(name=name, description="") for name in selected],
+        support=AgnoSupport("", "", "3.3.7", "agno.tools.file.file", "FileTools", params),
+    )
+    toolkit = _load_agno_toolkit(entry)
+    if expected is None:
+        assert set(toolkit.functions) == set(FileTools().functions)
+    elif expected:
+        assert set(toolkit.functions) == expected
+    else:
+        assert toolkit is None
+
+
+def _coding_entry(names, **kwargs):
+    return ToolkitEntry(
+        "agno", "coding", "CodingTools", [ToolFunction(n, "") for n in names],
+        AgnoSupport("", "", "3.3.7", "agno.tools.coding", "CodingTools", kwargs),
+    )
+
+
+@pytest.mark.parametrize(("names", "kwargs", "expected"), [
+    ([], {"include_tools": ["run_shell"]}, set()),
+    (["run_shell"], {"all": True, "enable_run_shell": False}, set()),
+    (["run_shell", "read_file"], {"all": True, "enable_run_shell": False}, {"read_file"}),
+    (["read_file", "old_fn", "older_fn"], {}, {"read_file"}),
+    (["old_fn"], {}, set()),
+    (["read_file"], {"include_tools": ["run_shell"]}, set()),
+    (["read_file"], {"include_tools": []}, set()),
+    (["read_file"], {"include_tools": ["run_shell", "read_file"]}, {"read_file"}),
+    (["read_file", "edit_file"], {"exclude_tools": ["edit_file"]}, {"read_file"}),
+])
+def test_coding_registration_boundaries(names, kwargs, expected):
+    instance = _load_agno_toolkit(_coding_entry(names, **kwargs))
+    if expected:
+        assert set(instance.get_async_functions()) == expected
+    else:
+        assert instance is None
+
+
+def test_disabled_switch_overrides_all_without_selection():
+    instance = _load_agno_toolkit(_coding_entry([], all=True, enable_run_shell=False))
+    assert "run_shell" not in instance.get_async_functions()
+
+
+def test_sofya_uses_registered_names():
+    entry = ToolkitEntry(
+        "agno", "sofya", "SofyaTools", [ToolFunction("extract_url_content", "")],
+        AgnoSupport("", "", "3.3.7", "agno.tools.sofya", "SofyaTools"),
+    )
+    assert set(_load_agno_toolkit(entry).get_async_functions()) == {"extract_url_content"}
+    entry.support.constructor_param_values = {"enable_extract": False, "all": True}
+    assert _load_agno_toolkit(entry) is None
+
+
+def test_rejects_extra_async_registration(monkeypatch):
+    class Unfiltered:
+        def __init__(self, include_tools):
+            self.include_tools = include_tools
+
+        def get_async_functions(self):
+            return {"read_file": None, "run_shell": None}
+
+    monkeypatch.setattr("agno.tools.coding.CodingTools", Unfiltered)
+    assert _load_agno_toolkit(_coding_entry(["read_file"])) is None
