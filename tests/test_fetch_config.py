@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sys
 import types
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -206,3 +206,40 @@ def test_build_stdio_mcp_tool_keeps_persistent_connection(monkeypatch):
     _build_mcp_tool(entry)
 
     assert "refresh_connection" not in mock_mcp_tools.call_args.kwargs
+
+
+async def test_v3_toolkit_discovery_and_explicit_permissions():
+    from startup.report_tools import report_tools
+    from startup.fetch_config import fetch_runtime_config
+    from config import TC_IMAGE_NAME, TC_IMAGE_TAG
+
+    http = AsyncMock()
+    await report_tools(http)
+    path, report = http.post.await_args.args
+    assert path == "/api/agent-tools/report"
+    assert report["agno_version"] == "3.3.7"
+    assert (report["image_name"], report["image_tag"]) == (TC_IMAGE_NAME, TC_IMAGE_TAG)
+    http.get.return_value = {"tools": []}
+    await fetch_runtime_config(http, report["agno_version"], TC_IMAGE_NAME, TC_IMAGE_TAG)
+    assert http.get.await_args.args[0] == (
+        f"/api/agent/runtime-config?runtime=agno&runtime_version=3.3.7&image_name={TC_IMAGE_NAME}&image_tag={TC_IMAGE_TAG}"
+    )
+    modules = {tool["name"]: tool["module"] for tool in report["toolkits"]}
+    assert modules["FileTools"] == "agno.tools.file.file"
+    assert modules["KnowledgeManagementTools"] == "agno.tools.knowledge.management"
+    entry = ToolkitEntry(
+        source="agno", toolkit_id="coding", toolkit_name="CodingTools", functions=[],
+        support=AgnoSupport("", "", "3.3.7", modules["CodingTools"], "CodingTools"),
+    )
+    assert "run_shell" not in _load_agno_toolkit(entry).functions
+    entry.functions = [ToolFunction(name="read_file", description="")]
+    assert set(_load_agno_toolkit(entry).functions) == {"read_file"}
+
+
+async def test_runtime_version_mismatch_stops_startup():
+    from startup.fetch_config import fetch_runtime_config, RuntimeMismatchError
+
+    http = AsyncMock()
+    http.get.side_effect = RuntimeError("RUNTIME_VERSION_MISMATCH")
+    with pytest.raises(RuntimeMismatchError):
+        await fetch_runtime_config(http, "3.3.7")

@@ -12,13 +12,23 @@
 
 ## 环境依赖
 
-python >= 3.12
+Python >= 3.12。本版使用 Agno 3.3.7、MCP 2.4.1 和 FastMCP 4.2.11，仅面向新部署。为每个成员使用独立空库，不要直接连接 Agno 2.x 库。Sabio 的 runtime_version 应为空（首次登记）或 3.3.7。镜像标签见 pyproject.toml。
+
+启动时按实际传输协议连接 MCP，握手失败将阻止登录。CodingTools 未指定函数时使用框架默认权限，运行 Shell 需显式开启。默认关闭定时裁剪。设置 AGNO_RUNS_TRIM_ENABLED=true 后，启动时及之后每 600 秒物理删除每个非活跃会话最近 30 条以外的运行记录。可通过 AGNO_RUNS_TRIM_KEEP 和 AGNO_RUNS_TRIM_INTERVAL 调整。/clear 只清空当前会话历史和用量缓存，保留长期记忆。
 
 容器镜像内已预装 Node.js、Playwright Chrome、Midscene CLI/SDK，可直接使用
 `midscene`、`midscene-web`、`midscene-test` 进行视觉自动化和 E2E 测试。Midscene
 运行时需按所选模型注入官方推荐的 `MIDSCENE_MODEL_API_KEY`、
 `MIDSCENE_MODEL_BASE_URL`、`MIDSCENE_MODEL_NAME`、`MIDSCENE_MODEL_FAMILY`。
 高级参数、专用 Insight / Planning 模型和调试变量可通过环境变量配置。
+
+## 工具结果和上下文
+
+默认保留最近 5 轮对话，关闭卸载和压缩。开发类 Agent 可在 `agent.runtime.env` 设置 `AGNO_OFFLOAD_TOOL_RESULTS=true`，重新启动后生效。
+
+- 超过 `AGNO_OFFLOAD_THRESHOLD_CHARS`（默认 16000 字符）的适用工具结果由 Agno 写入同一 PostgreSQL 的 AgentFS。数据库账号需要建表和创建 schema 的权限。模型通过 read_result、search_result 回读。单条超过 8000000 字节或会话配额耗尽时可能仅有截断提示。单独裁剪 Run 不会清理正文。
+- `AGNO_MAX_TOOL_CALLS_FROM_HISTORY` 未设置时，开启卸载保留最近 2 次工具调用，关闭卸载保留 0 次。原有显式值优先，包括 0。要让近期引用进入下一轮，请移除旧的显式 0 或改为正数。窗口外的引用不会自动找回。
+- `AGNO_COMPACTION_ENABLED=true` 默认仅在模型报告上下文超限时尝试压缩。再设置正整数 `AGNO_COMPACTION_AT_TOKENS` 可启用主动压缩，此时由 SDK 管理历史窗口，`AGNO_NUM_HISTORY_RUNS` 不再是硬上限。阈值按本地估算，摘要会增加模型调用并保留原始记录。仅设置阈值不会开启压缩。
 
 ## 模型配置
 
@@ -117,4 +127,6 @@ pytest -v
 pytest -v -s
 ```
 
-测试文件位于 `tests/` 目录，共 73 个用例，覆盖 config、builder、session、process、learning、trim、otel 各模块。
+测试文件位于 `tests/` 目录，覆盖 config、builder、session、process、learning、trim、otel 各模块。
+
+将 AGNO_TEST_POSTGRES_URL 设置为本地 PostgreSQL 测试实例的连接地址，再运行 `python -m pytest -q`。账号需可连接 postgres 并有建库权限。测试自动创建并清理独立的随机数据库，未设置该变量时跳过 PostgreSQL 集成测试。

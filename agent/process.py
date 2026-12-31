@@ -24,7 +24,7 @@ import tempfile
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 from agno.media import Audio as AgnoAudio
 from agno.media import File as AgnoFile
@@ -33,6 +33,7 @@ from agno.media import Video as AgnoVideo
 from agno.models.message import Message
 from agno.run.agent import (
     ReasoningContentDeltaEvent,
+    RunCancelledEvent,
     RunCompletedEvent,
     RunContentEvent,
     RunErrorEvent,
@@ -42,8 +43,7 @@ from agno.run.agent import (
     ToolCallStartedEvent,
 )
 from agno.run.base import RunStatus
-from agno.run.cancel import acancel_run as agno_acancel_run
-from agno.agent._storage import aread_or_create_session, aupsert_session
+from agent.history import persist_run, run_history_write
 
 from sabio_client_sdk import (
     AttachmentLoadError,
@@ -471,16 +471,8 @@ async def typing_heartbeat(client: TeamchatClient, msg: ChatMessage, reply_to: s
             client.send_typing(SendTypingOptions(kind=msg.kind, to=reply_to, status="start"))
 
 
-async def _upsert_run_to_session(session_id: str, user_id: str, run: RunOutput) -> None:
-    """读取（或创建）session，追加 run，写回数据库。
-
-    公共 helper：封装"读 session → upsert_run → 写回 DB"模式，
-    供需要在 Python 对象层操作 session runs 的地方复用。
-    """
-    agent = get_agent()
-    session = await aread_or_create_session(agent, session_id=session_id, user_id=user_id)
-    session.upsert_run(run)
-    await aupsert_session(agent, session)
+async def _upsert_run_to_session(run: RunOutput) -> None:
+    await run_history_write(persist_run, get_agent().db, run)
 
 
 async def record_messages(msgs: list[ChatMessage]) -> None:
@@ -500,28 +492,26 @@ async def record_messages(msgs: list[ChatMessage]) -> None:
     last_msg = msgs[-1]
     session_id = f"direct:{last_msg.from_user}" if last_msg.is_direct() else f"group:{last_msg.to}"
     session_user_id = last_msg.from_user if last_msg.is_direct() else last_msg.to
+    texts = [m for m in msgs if _is_text_message(m.content)]
+    if not texts:
+        return
     agent = get_agent()
+    batch_key = json.dumps([agent.id, session_id, [m.id for m in texts]])
+    run = RunOutput(
+        run_id=str(uuid5(NAMESPACE_URL, batch_key)),
+        agent_id=agent.id,
+        agent_name=agent.name,
+        session_id=session_id,
+        user_id=session_user_id,
+        messages=[Message(role="user", content=_build_sender_input(m)) for m in texts],
+        status=RunStatus.completed,
+    )
     try:
-        user_messages = [
-            Message(role="user", content=_build_sender_input(m))
-            for m in msgs
-            if _is_text_message(m.content)
-        ]
-        if not user_messages:
-            return
-        run = RunOutput(
-            run_id=str(uuid4()),
-            agent_id=agent.id,
-            agent_name=agent.name,
-            session_id=session_id,
-            user_id=session_user_id,
-            messages=user_messages,
-            status=RunStatus.completed,
-        )
-        await _upsert_run_to_session(session_id, session_user_id, run)
-        logger.info(f"[record_messages] 写入 session 历史: session={session_id} count={len(user_messages)}")
-    except Exception as e:
-        logger.warning(f"[record_messages] 写入 session 失败: {e}", exc_info=True)
+        await _upsert_run_to_session(run)
+    except Exception:
+        logger.exception("消息落库失败 session=%s run=%s source_ids=%s", session_id, run.run_id, [m.id for m in texts])
+        raise
+    logger.info("[record_messages] 已保存 session=%s run=%s count=%d", session_id, run.run_id, len(texts))
 
 
 async def process_message(client: TeamchatClient, msg: ChatMessage, lang: str = "en") -> None:
@@ -805,6 +795,15 @@ async def process_messages(client: TeamchatClient, msgs: list[ChatMessage], lang
                         {"final": True, "usage": run_usage} if run_usage is not None else {"final": True},
                         source_message_id=last_msg.id,
                     )
+            elif isinstance(event, RunCancelledEvent):
+                run_ended = True
+                await _flush_stream(flush_pending=True)
+                if run_id:
+                    await _send_stream_event(
+                        client, last_msg.kind, reply_to, run_id,
+                        StreamEventType.RUN_COMPLETED, {"final": True, "interrupted": True},
+                        source_message_id=last_msg.id,
+                    )
             elif isinstance(event, RunErrorEvent):
                 run_ended = True
                 await _flush_stream(flush_pending=True)  # 错误终态前也不能丢失原始文本
@@ -815,29 +814,23 @@ async def process_messages(client: TeamchatClient, msgs: list[ChatMessage], lang
                         {"error": str(event.content or "unknown error")},
                     )
             else:
-                logger.info(f"[stream] unhandled event type={type(event).__name__} repr={repr(event)[:200]}")
+                logger.debug("[stream] unhandled event type=%s", type(event).__name__)
 
         logger.info(f"[{session_id}] arun 完成 (msgs={len(msgs)})")
 
         # arun() 结束后，把本次 run 的 messages 投入 learning 队列（非阻塞，不影响响应延迟）
-        # messages 从 agent session 的最后一个 run 里取，agno 在 arun() 返回前已完成写入
         if learning_is_enabled() and run_id:
             try:
-                session_obj = await agent.aget_session(session_id=session_id, user_id=session_user_id)
-                if session_obj and session_obj.runs:
-                    # 只取 RunOutput 类型（排除 TeamRunOutput / WorkflowRunOutput）
-                    # 按 run_id 匹配本次 run，找不到则取最后一个 RunOutput
-                    agent_runs = [r for r in session_obj.runs if isinstance(r, RunOutput)]
-                    current_run = next(
-                        (r for r in reversed(agent_runs) if r.run_id == run_id),
-                        agent_runs[-1] if agent_runs else None,
+                current_run = await asyncio.to_thread(agent.db.get_run, run_id)
+                if (isinstance(current_run, RunOutput) and current_run.session_id == session_id
+                        and current_run.user_id == session_user_id and current_run.messages):
+                    await enqueue_learning(
+                        messages=current_run.messages,
+                        user_id=session_user_id,
+                        session_id=session_id,
                     )
-                    if current_run and current_run.messages:
-                        await enqueue_learning(
-                            messages=current_run.messages,
-                            user_id=session_user_id,
-                            session_id=session_id,
-                        )
+                else:
+                    logger.warning("[learning] 未找到本轮消息 session=%s run=%s", session_id, run_id)
             except Exception as e:
                 logger.warning(f"[learning] 获取 session messages 失败（不影响主流程）: {e}")
 

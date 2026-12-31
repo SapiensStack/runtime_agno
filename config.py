@@ -25,12 +25,15 @@ config.py — 纯配置，无业务逻辑
     AGNO_DB_PORT               Postgres 端口号
     AGNO_DB_USER               Postgres 用户名
     AGNO_DB_PASSWORD           Postgres 密码
-    AGNO_RUNS_TRIM_KEEP                  每个 session 最多保留的 runs 条数（默认 20）
+    AGNO_RUNS_TRIM_ENABLED               启用定时物理删除（默认关闭）
+    AGNO_RUNS_TRIM_KEEP                  每个 session 最多保留的 runs 条数（默认 30）
     AGNO_RUNS_TRIM_INTERVAL              DB 裁剪任务间隔秒数（默认 600）
     AGNO_NUM_HISTORY_RUNS               传给 LLM 的最大历史 run 条数（默认 5）
-    AGNO_MAX_TOOL_CALLS_FROM_HISTORY     历史中保留的工具调用条数（默认 0，即不保留）
-    AGNO_NUM_PAST_SESSIONS_TO_SEARCH     跨 session 搜索时查找的 session 数量（默认 10）
-    AGNO_NUM_PAST_SESSION_RUNS_IN_SEARCH 每个历史 session 取的 run 数量（默认 5）
+    AGNO_MAX_TOOL_CALLS_FROM_HISTORY     历史工具调用上限（卸载开启时默认 2，否则 0）
+    AGNO_OFFLOAD_TOOL_RESULTS           启用工具结果卸载（默认关闭）
+    AGNO_OFFLOAD_THRESHOLD_CHARS        超过此字符数才卸载（默认 16000）
+    AGNO_COMPACTION_ENABLED             启用上下文压缩（默认关闭）
+    AGNO_COMPACTION_AT_TOKENS           主动压缩阈值（省略时仅超限恢复）
     # DB_NAME 不需要配置，自动取 AGNO_TEAMCHAT_AGENT_ID 作为数据库名
 """
 from __future__ import annotations
@@ -38,6 +41,8 @@ from __future__ import annotations
 import os
 import tomllib
 from pathlib import Path
+
+from sqlalchemy.engine import URL
 
 
 def _read_pyproject() -> dict:
@@ -47,8 +52,10 @@ def _read_pyproject() -> dict:
         with open(toml_path, "rb") as f:
             data = tomllib.load(f)
         return data.get("project", {})
-    except Exception:
-        return {}
+    except FileNotFoundError:
+        from importlib.metadata import metadata
+        package = metadata("agno-agent")
+        return {"name": package["Name"], "version": package["Version"]}
 
 
 def _require_env(key: str) -> str:
@@ -72,7 +79,14 @@ AGNO_DB_PORT     = _require_env("AGNO_DB_PORT")
 AGNO_DB_USER     = _require_env("AGNO_DB_USER")
 AGNO_DB_PASSWORD = _require_env("AGNO_DB_PASSWORD")
 DB_NAME          = AGENT_ID  # 数据库名自动取 agent id
-DB_URL           = f"postgresql://{AGNO_DB_USER}:{AGNO_DB_PASSWORD}@{AGNO_DB_HOST}:{AGNO_DB_PORT}/{DB_NAME}"
+DB_URL = URL.create(
+    "postgresql+psycopg",
+    username=AGNO_DB_USER,
+    password=AGNO_DB_PASSWORD,
+    host=AGNO_DB_HOST,
+    port=int(AGNO_DB_PORT),
+    database=DB_NAME,
+)
 
 # ── 主模型参数 ────────────────────────────────────────────
 API_KEY = _require_env("AGNO_API_KEY")
@@ -99,6 +113,7 @@ TC_IMAGE_NAME = _pyproject.get("name", "")
 TC_IMAGE_TAG  = _pyproject.get("version", "")
 
 # ── DB 裁剪参数 ───────────────────────────────────────────
+RUNS_TRIM_ENABLED = os.environ.get("AGNO_RUNS_TRIM_ENABLED", "").strip().lower() in ("1", "true", "yes")
 # 每个 session 最多保留的 runs 条数，需大于 num_history_runs，留一定余量
 RUNS_TRIM_KEEP     = int(os.environ.get("AGNO_RUNS_TRIM_KEEP",     "30"))
 # 裁剪任务执行间隔（秒）
@@ -108,9 +123,30 @@ RUNS_TRIM_INTERVAL = int(os.environ.get("AGNO_RUNS_TRIM_INTERVAL", "600"))
 # 传给 LLM 的最大历史 run 条数。
 # 用 run 粒度裁剪可以避免把 tool_use / tool_result 拆散后再注入模型。
 NUM_HISTORY_RUNS                = int(os.environ.get("AGNO_NUM_HISTORY_RUNS",                "5"))
-# 历史中保留的工具调用条数，0 表示不保留任何工具调用消息
-MAX_TOOL_CALLS_FROM_HISTORY     = int(os.environ.get("AGNO_MAX_TOOL_CALLS_FROM_HISTORY",     "0"))
-# 跨 session 语义搜索时查找的历史 session 数量
-NUM_PAST_SESSIONS_TO_SEARCH     = int(os.environ.get("AGNO_NUM_PAST_SESSIONS_TO_SEARCH",     "10"))
-# 每个历史 session 取的 run 数量
-NUM_PAST_SESSION_RUNS_IN_SEARCH = int(os.environ.get("AGNO_NUM_PAST_SESSION_RUNS_IN_SEARCH", "5"))
+
+
+def _context_flag(key: str) -> bool:
+    value = os.environ.get(key, "false").strip().lower()
+    if value not in ("true", "1", "yes", "false", "0", "no"):
+        raise ValueError(f"{key} 必须是布尔值")
+    return value in ("true", "1", "yes")
+
+
+OFFLOAD_TOOL_RESULTS = _context_flag("AGNO_OFFLOAD_TOOL_RESULTS")
+OFFLOAD_THRESHOLD_CHARS = int(os.environ.get("AGNO_OFFLOAD_THRESHOLD_CHARS", "16000"))
+if OFFLOAD_THRESHOLD_CHARS < 1:
+    raise ValueError("AGNO_OFFLOAD_THRESHOLD_CHARS 必须为正整数")
+
+# 有卸载时保留近期工具引用。未卸载时避免把大型原文自动带进下一轮。
+MAX_TOOL_CALLS_FROM_HISTORY = int(os.environ.get(
+    "AGNO_MAX_TOOL_CALLS_FROM_HISTORY", "2" if OFFLOAD_TOOL_RESULTS else "0"
+))
+if MAX_TOOL_CALLS_FROM_HISTORY < 0:
+    raise ValueError("AGNO_MAX_TOOL_CALLS_FROM_HISTORY 不能为负数")
+
+COMPACTION_ENABLED = _context_flag("AGNO_COMPACTION_ENABLED")
+COMPACTION_AT_TOKENS = None
+if "AGNO_COMPACTION_AT_TOKENS" in os.environ:
+    COMPACTION_AT_TOKENS = int(os.environ["AGNO_COMPACTION_AT_TOKENS"])
+    if COMPACTION_AT_TOKENS < 1:
+        raise ValueError("AGNO_COMPACTION_AT_TOKENS 必须为正整数")

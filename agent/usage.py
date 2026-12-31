@@ -91,3 +91,7 @@ async def fetch_session_usage(agent: Any, session_id: str, user_id: str) -> dict
 def clear_cached_session_usage() -> None:
     """清空 usage 缓存，主要供测试和运行时重置使用。"""
     _session_usage.clear()
+
+
+def invalidate_session_usage(session_id: str) -> None:
+    _session_usage.pop(session_id, None)

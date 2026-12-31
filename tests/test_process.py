@@ -215,7 +215,7 @@ async def test_process_message_direct(direct_msg):
     mock_agent = _make_mock_agent()
 
     with patch.object(process_mod, "get_agent", return_value=mock_agent), \
-         patch.object(process_mod, "LEARNING_ENABLED", False), \
+         patch.object(process_mod, "learning_is_enabled", return_value=False), \
          patch.object(learning_mod, "_learning_machine", None):
 
         await process_mod.process_message(client, direct_msg)
@@ -280,7 +280,7 @@ async def test_process_message_group(group_msg):
     mock_agent = _make_mock_agent()
 
     with patch.object(process_mod, "get_agent", return_value=mock_agent), \
-         patch.object(process_mod, "LEARNING_ENABLED", False), \
+         patch.object(process_mod, "learning_is_enabled", return_value=False), \
          patch.object(learning_mod, "_learning_machine", None):
 
         await process_mod.process_message(client, group_msg)
@@ -345,7 +345,7 @@ async def test_process_message_typing_sent(direct_msg):
     mock_agent = _make_mock_agent()
 
     with patch.object(process_mod, "get_agent", return_value=mock_agent), \
-         patch.object(process_mod, "LEARNING_ENABLED", False), \
+         patch.object(process_mod, "learning_is_enabled", return_value=False), \
          patch.object(learning_mod, "_learning_machine", None):
 
         await process_mod.process_message(client, direct_msg)
@@ -375,7 +375,7 @@ async def test_process_message_exception(direct_msg):
 
     learning_mod = _get_learning_mod()
     with patch.object(process_mod, "get_agent", return_value=mock_agent), \
-         patch.object(process_mod, "LEARNING_ENABLED", False), \
+         patch.object(process_mod, "learning_is_enabled", return_value=False), \
          patch.object(learning_mod, "_learning_machine", None):
 
         await process_mod.process_message(client, direct_msg)
@@ -406,7 +406,7 @@ async def test_process_message_run_cancelled(direct_msg):
 
     learning_mod = _get_learning_mod()
     with patch.object(process_mod, "get_agent", return_value=mock_agent), \
-         patch.object(process_mod, "LEARNING_ENABLED", False), \
+         patch.object(process_mod, "learning_is_enabled", return_value=False), \
          patch.object(learning_mod, "_learning_machine", None):
 
         with pytest.raises(asyncio.CancelledError):
@@ -462,7 +462,7 @@ async def test_buffer_stream_merges_content_delta(direct_msg):
     process_mod = _get_process_mod()
     learning_mod = _get_learning_mod()
     with patch.object(process_mod, "get_agent", return_value=mock_agent), \
-         patch.object(process_mod, "LEARNING_ENABLED", False), \
+         patch.object(process_mod, "learning_is_enabled", return_value=False), \
          patch.object(learning_mod, "_learning_machine", None):
 
         await process_mod.process_message(client, direct_msg)
@@ -511,7 +511,7 @@ async def test_buffer_stream_flush_on_type_change(direct_msg):
     process_mod = _get_process_mod()
     learning_mod = _get_learning_mod()
     with patch.object(process_mod, "get_agent", return_value=mock_agent), \
-         patch.object(process_mod, "LEARNING_ENABLED", False), \
+         patch.object(process_mod, "learning_is_enabled", return_value=False), \
          patch.object(learning_mod, "_learning_machine", None):
 
         await process_mod.process_message(client, direct_msg)
@@ -681,14 +681,9 @@ async def test_build_multimodal_input_fenced_code_block_link_ignored():
 async def test_build_multimodal_input_real_link_outside_code_span_as_text():
     """code span 外的真实非图片链接当作普通文本处理，不抛异常。"""
     from agent.process import build_multimodal_input
-    from agno.models.message import Message
 
     text = "参考 [文档](./report.md) 这里"
-    result = await build_multimodal_input(text)
-    # 包含附件 token，返回 Message，非图片 URL 被降级为 text block
-    assert isinstance(result, Message)
-    content = result.content
-    assert any(b.get("type") == "text" and "./report.md" in b.get("text", "") for b in content)
+    assert await build_multimodal_input(text) == text
 
 
 @pytest.mark.asyncio
@@ -740,15 +735,10 @@ async def test_build_multimodal_input_rejects_local_image_path():
 async def test_build_multimodal_input_mixed_code_span_and_real_link():
     """code span 内伪链接 + code span 外真实非图片链接，不抛异常，非图片降级为文本。"""
     from agent.process import build_multimodal_input
-    from agno.models.message import Message
 
     # code span 里的链接 + 外面的真实非图片链接
     text = "用 `[dummy](./fake.md)` 查看，也见 [真实文档](./real.pdf)"
-    result = await build_multimodal_input(text)
-    assert isinstance(result, Message)
-    content = result.content
-    # code span 外的非图片链接被降级为 text block
-    assert any(b.get("type") == "text" and "./real.pdf" in b.get("text", "") for b in content)
+    assert await build_multimodal_input(text) == text
 
 
 @pytest.mark.asyncio
@@ -903,32 +893,28 @@ def test_restart_command_requires_sabio_meta():
 
 
 @pytest.mark.asyncio
-async def test_clear_session_history_deletes_session_row():
-    """清理会话历史只删除当前 session 的 agno_sessions 记录。"""
-    mod = _get_mod()
+async def test_clear_session_history_invalidates_only_target():
+    from agent.history import clear_history
+    from agent.usage import cache_session_usage, get_cached_session_usage
 
-    mock_result = MagicMock()
-    mock_result.rowcount = 1
+    db = MagicMock()
+    db.delete_session.return_value = True
+    for sid in ("direct:u", "direct:v"):
+        cache_session_usage(sid, {"input_tokens": 1})
+    assert await clear_history(db, "direct:u", "u")
+    db.delete_session.assert_called_once_with(session_id="direct:u", user_id="u")
+    assert get_cached_session_usage("direct:u") is None
+    assert get_cached_session_usage("direct:v")["inputTokens"] == 1
 
-    mock_conn = MagicMock()
-    mock_conn.execute.return_value = mock_result
 
-    mock_begin = MagicMock()
-    mock_begin.__enter__ = MagicMock(return_value=mock_conn)
-    mock_begin.__exit__ = MagicMock(return_value=False)
+async def test_native_cancel_closes_stream_once(direct_msg, monkeypatch):
+    from agno.run.agent import RunStartedEvent, RunCancelledEvent
+    from agent import process
 
-    mock_engine = MagicMock()
-    mock_engine.begin.return_value = mock_begin
-
-    async def _run_sync(func, *args, **kwargs):
-        return func(*args, **kwargs)
-
-    with patch("sqlalchemy.create_engine", return_value=mock_engine), \
-         patch("asyncio.to_thread", side_effect=_run_sync):
-        deleted = await mod._clear_session_history("direct:user-1")
-
-    assert deleted == 1
-    sql_arg, params = mock_conn.execute.call_args.args
-    assert "DELETE FROM agno_sessions WHERE session_id = :session_id" in str(sql_arg)
-    assert params == {"session_id": "direct:user-1"}
-    mock_engine.dispose.assert_called_once()
+    client = _make_mock_client()
+    agent = _make_mock_agent([RunStartedEvent(run_id="cancel-test"), RunCancelledEvent(run_id="cancel-test")])
+    monkeypatch.setattr(process, "get_agent", lambda: agent)
+    await process.process_message(client, direct_msg)
+    completed = [c.args[0].content for c in client.send_message.call_args_list if "run_completed" in c.args[0].content]
+    assert len(completed) == 1
+    assert "interrupted=true" in completed[0]

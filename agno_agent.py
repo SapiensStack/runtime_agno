@@ -55,7 +55,7 @@ from agent.group_response import should_respond_to_message
 from agent.trim import start_task as _trim_start_task
 from agent.otel import patch_otel_unicode as _patch_otel_unicode
 from agent.session import get_session_task, get_active_run_id, enqueue_message, enqueue_messages, set_lang
-from agent.session import shutdown_session_workers
+from agent.session import clear_session, shutdown_session_workers
 from agent.stream_buffer import is_marker, handle_marker
 from config import (
     SERVER_URL, API_TOKEN, AGENT_ID, AGENT_NAME,
@@ -180,25 +180,6 @@ async def _cancel_background_tasks(tasks: list[asyncio.Task]) -> None:
     for task in pending:
         task.cancel()
     await asyncio.gather(*pending, return_exceptions=True)
-
-
-async def _clear_session_history(session_id: str) -> int:
-    """删除当前 agent 数据库中的指定 session 历史，返回删除行数。"""
-    from sqlalchemy import create_engine, text as sa_text
-
-    def _sync_delete() -> int:
-        engine = create_engine(DB_URL, pool_pre_ping=True)
-        try:
-            with engine.begin() as conn:
-                result = conn.execute(
-                    sa_text("DELETE FROM agno_sessions WHERE session_id = :session_id"),
-                    {"session_id": session_id},
-                )
-                return int(result.rowcount or 0)
-        finally:
-            engine.dispose()
-
-    return await asyncio.to_thread(_sync_delete)
 
 
 async def run() -> int:
@@ -346,28 +327,9 @@ async def run() -> int:
         if content == "/clear":
             reply_to = msg.from_user if msg.is_direct() else msg.to
             session_id = f"direct:{msg.from_user}" if msg.is_direct() else f"group:{msg.to}"
-            worker_task = get_session_task(session_id)
-            run_id = get_active_run_id(session_id)
-            if worker_task and not worker_task.done():
-                logger.info(f"[clear] cancel session_worker task before clearing session={session_id} run_id={run_id}")
-                if run_id:
-                    try:
-                        await agno_acancel_run(run_id)
-                        logger.info(f"[clear] agno_acancel_run called for run_id={run_id}")
-                    except Exception as e:
-                        logger.warning(f"[clear] agno_acancel_run 失败（不影响 task.cancel）: {e}")
-                worker_task.cancel()
-                try:
-                    await asyncio.wait_for(worker_task, timeout=5.0)
-                except asyncio.TimeoutError:
-                    logger.warning(f"[clear] 等待 session_worker 取消超时，继续清理 session={session_id}")
-                except asyncio.CancelledError:
-                    pass
-                except Exception as e:
-                    logger.warning(f"[clear] session_worker 取消时返回异常（继续清理）: {e}")
-
             try:
-                deleted = await _clear_session_history(session_id)
+                user_id = msg.from_user if msg.is_direct() else msg.to
+                deleted = await clear_session(session_id, user_id, client)
                 logger.info(f"[clear] session history cleared session={session_id} deleted={deleted}")
                 await client.send_message(
                     SendMessageOptions(kind=msg.kind, to=reply_to, content=get_msg("clear_done", runtime_config.lang), source_message_id=msg.id)

@@ -17,14 +17,20 @@ import os
 from typing import Any, Optional
 
 from agno.agent import Agent
+from agno.compaction import Compaction
 from agno.db.postgres import PostgresDb
+from agno.offload import ResultStore
 from agno.skills import Skills
 from agno.skills.loaders.local import LocalSkills
+from agno.tools.mcp import MCPTools
+from sqlalchemy.engine import URL
 
 from config import (
     AGENT_ID,
     AGENT_NAME,
     API_KEY,
+    COMPACTION_AT_TOKENS,
+    COMPACTION_ENABLED,
     DB_URL,
     DEBUG_MODE,
     MAX_TOOL_CALLS_FROM_HISTORY,
@@ -32,8 +38,8 @@ from config import (
     LLM_BASE_URL,
     LLM_REASONING_EFFORT,
     NUM_HISTORY_RUNS,
-    NUM_PAST_SESSION_RUNS_IN_SEARCH,
-    NUM_PAST_SESSIONS_TO_SEARCH,
+    OFFLOAD_THRESHOLD_CHARS,
+    OFFLOAD_TOOL_RESULTS,
 )
 from startup.fetch_config import AgentRuntimeConfig, build_tool_instances
 
@@ -182,7 +188,7 @@ def _build_skills(runtime_config: AgentRuntimeConfig) -> Optional[Skills]:
 _db: Optional[PostgresDb] = None
 
 
-def ensure_database(db_url: str) -> None:
+def ensure_database(db_url: str | URL) -> None:
     """确保目标数据库存在，不存在则创建。"""
     from sqlalchemy import create_engine, text
     from sqlalchemy.engine import make_url
@@ -199,7 +205,8 @@ def ensure_database(db_url: str) -> None:
                 {"name": db_name}
             ).scalar()
             if not exists:
-                conn.execute(text(f'CREATE DATABASE "{db_name}"'))
+                quoted = engine.dialect.identifier_preparer.quote_identifier(db_name)
+                conn.execute(text(f"CREATE DATABASE {quoted}"))
                 logger.info(f"数据库 {db_name} 创建成功")
             else:
                 logger.info(f"数据库 {db_name} 已存在")
@@ -225,14 +232,6 @@ _agent_base_additional_context: str = ""
 _managed_mcp_tools: list[Any] = []
 
 
-def _is_mcp_tool(tool: Any) -> bool:
-    """判断工具是否为 Agno MCPTools 或兼容的 MultiMCPTools。"""
-    return any(
-        base.__name__ in {"MCPTools", "MultiMCPTools"}
-        for base in type(tool).__mro__
-    )
-
-
 async def connect_managed_mcp_tools(agent: Agent) -> None:
     """预连接 Agent 的 MCP 工具，并将其生命周期提升到应用进程级。"""
     global _managed_mcp_tools
@@ -241,10 +240,10 @@ async def connect_managed_mcp_tools(agent: Agent) -> None:
 
     try:
         for tool in tools:
-            if not _is_mcp_tool(tool) or tool in _managed_mcp_tools:
+            if not isinstance(tool, MCPTools) or tool in _managed_mcp_tools:
                 continue
-            await tool.connect()
-            if not tool.initialized:
+            connected_ok = await tool.connect()
+            if not connected_ok or not tool.initialized:
                 raise RuntimeError(f"MCP 工具连接失败: {tool}")
             connected.append(tool)
             logger.info("MCP 工具已由应用托管连接: %s", tool)
@@ -297,6 +296,11 @@ async def init_agent(runtime_config: AgentRuntimeConfig) -> Agent:
 
     logger.info(f"使用动态配置创建 agent：tools={len(tools)} skills={skill_count}")
 
+    # SDK 的 True 只处理模型超限，显式设置阈值才主动压缩。
+    compaction = COMPACTION_ENABLED
+    if COMPACTION_ENABLED and COMPACTION_AT_TOKENS is not None:
+        compaction = Compaction(compact_at_tokens=COMPACTION_AT_TOKENS)
+
     _agent = Agent(
         name=AGENT_NAME,
         id=AGENT_ID,
@@ -310,26 +314,21 @@ async def init_agent(runtime_config: AgentRuntimeConfig) -> Agent:
         additional_context=additional_context,
         add_name_to_context=True,
         add_datetime_to_context=True,
-        add_location_to_context=True,
         tools=tools,
         # agno 原生 Skills：懒加载，按需读取完整 instructions，节省 token
         skills=skills_obj,
         db=get_db(),
-        # add_learnings_to_context 不设置（保持默认 True 无意义）：
-        # 我们不挂 agent._learning，learning context 由 process_message 在 arun() 前主动注入
+        # Sabio 私聊用用户 ID、群聊用群 ID 作为 user_id，分别固定映射到 direct:<用户 ID> 和 group:<群 ID>。
+        # Agno 跨会话搜索按 user_id 筛选并排除当前会话，通常没有其他候选，因此只启用当前会话历史。
         add_history_to_context=True,
         num_history_runs=NUM_HISTORY_RUNS,
         max_tool_calls_from_history=MAX_TOOL_CALLS_FROM_HISTORY,
-        search_past_sessions=True,
-        num_past_sessions_to_search=NUM_PAST_SESSIONS_TO_SEARCH,
-        num_past_session_runs_in_search=NUM_PAST_SESSION_RUNS_IN_SEARCH,
         debug_mode=DEBUG_MODE,
         telemetry=False,
         read_chat_history=True,
-        store_history_messages=False,
-        store_tool_messages=True,
-        compress_tool_results=False,
-        read_tool_call_history=True, # 设置了 store_tool_messages 为false，这里打开没什么意义
+        read_tool_call_history=True,
+        offload_tool_results=ResultStore(threshold_chars=OFFLOAD_THRESHOLD_CHARS) if OFFLOAD_TOOL_RESULTS else False,
+        compaction=compaction,
     )
     return _agent
 

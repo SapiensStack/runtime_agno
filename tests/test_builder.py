@@ -214,7 +214,7 @@ class TestInitAgent:
         kwargs = mock_agent_ctor.call_args.kwargs
         assert kwargs["num_history_runs"] == 7
         assert "num_history_messages" not in kwargs
-        assert kwargs["search_past_sessions"] is True
+        assert kwargs["read_chat_history"] is True
         assert kwargs["read_tool_call_history"] is True
 
 
@@ -225,16 +225,18 @@ class TestManagedMcpTools:
     async def test_connect_managed_mcp_tools_connects_only_mcp(self, monkeypatch):
         import agent.builder as builder_mod
 
-        class MCPTools:
+        class TestTool(builder_mod.MCPTools):
             def __init__(self):
-                self.initialized = False
+                super().__init__(command="python test_mcp.py")
                 self.connect = AsyncMock(side_effect=self._mark_connected)
 
             async def _mark_connected(self):
-                self.initialized = True
+                self._initialized = True
+                return True
 
-        mcp_tool = MCPTools()
-        regular_tool = MagicMock()
+        mcp_tool = TestTool()
+        # 同名但不继承 SDK 类型的工具不能被 Runtime 接管。
+        regular_tool = type("MCPTools", (), {"initialized": True})()
         agent = MagicMock(tools=[mcp_tool, regular_tool])
         monkeypatch.setattr(builder_mod, "_managed_mcp_tools", [])
 
@@ -257,31 +259,32 @@ class TestManagedMcpTools:
     async def test_connect_managed_mcp_tools_fails_when_not_initialized(self, monkeypatch):
         import agent.builder as builder_mod
 
-        class MCPTools:
+        class TestTool(builder_mod.MCPTools):
             initialized = False
             connect = AsyncMock()
 
         monkeypatch.setattr(builder_mod, "_managed_mcp_tools", [])
 
         with pytest.raises(RuntimeError, match="连接失败"):
-            await builder_mod.connect_managed_mcp_tools(MagicMock(tools=[MCPTools()]))
+            await builder_mod.connect_managed_mcp_tools(MagicMock(tools=[TestTool()]))
 
     @pytest.mark.asyncio
     async def test_connect_managed_mcp_tools_rolls_back_partial_connections(self, monkeypatch):
         """后续 MCP 连接失败时回收本轮已成功连接的工具。"""
         import agent.builder as builder_mod
 
-        class MCPTools:
+        class TestTool(builder_mod.MCPTools):
             def __init__(self, initialized_after_connect):
-                self.initialized = False
+                super().__init__(command="python test_mcp.py")
                 self.initialized_after_connect = initialized_after_connect
                 self.close = AsyncMock()
 
             async def connect(self):
-                self.initialized = self.initialized_after_connect
+                self._initialized = self.initialized_after_connect
+                return self.initialized
 
-        connected = MCPTools(True)
-        failed = MCPTools(False)
+        connected = TestTool(True)
+        failed = TestTool(False)
         monkeypatch.setattr(builder_mod, "_managed_mcp_tools", [])
 
         with pytest.raises(RuntimeError, match="连接失败"):

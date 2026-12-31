@@ -15,7 +15,9 @@ from sabio_client_sdk import ChatMessage, TeamchatClient, find_sabio_meta
 
 from config import AGENT_ID, AGENT_NAME
 from agent.group_response import should_respond_to_message
-from agent.process import process_message, process_messages, record_messages
+from agent.process import process_messages, record_messages
+from agent.history import session_lock, clear_history
+from agent.builder import get_db
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +39,7 @@ _active_run_ids: dict[str, str] = {}
 
 # 进程关闭 / 重启时置为 True，避免被取消的 worker 自动重建。
 _shutting_down: bool = False
+_clearing: set[str] = set()
 
 # 所有 session 共享 builder 中的同一个 Agno Agent。Agent 在 run 期间会修改
 # model/tools/hooks 等运行态，因此不同 session 不能同时调用 process_messages。
@@ -78,6 +81,8 @@ def _restart_worker_if_needed(session_id: str, q: asyncio.Queue, client: Teamcha
         _session_queues.pop(session_id, None)
         _active_run_ids.pop(session_id, None)
         return
+    if session_id in _clearing:
+        return
     if not q.empty():
         logger.info(f"session_worker [{session_id}] 重建（队列中还有 {q.qsize()} 条消息）")
         _session_queues[session_id] = q
@@ -89,133 +94,96 @@ def _restart_worker_if_needed(session_id: str, q: asyncio.Queue, client: Teamcha
 
 
 def _mark_read_for_msg(client: TeamchatClient, msg: ChatMessage) -> None:
-    """消息进入处理流程后立即标记已读。"""
+    """仅在处理完成或静默记录成功后推进已读水位。"""
     if msg.is_direct():
         client.sessions.mark_read("direct", msg.from_user, msg.ts)
     else:
         client.sessions.mark_read("group", msg.to, msg.ts)
 
 
-async def _wait_for_interrupt(
-    session_id: str, q: asyncio.Queue, client: TeamchatClient,
-) -> ChatMessage:
-    """从队列中持续取消息，直到拿到一条需要响应的消息。
-
-    多成员群未 mention 的消息在此处静默入库后继续等待，不会返回给调用方。
-    """
-    while True:
-        msg: ChatMessage = await q.get()
+async def _process_batch(session_id: str, q: asyncio.Queue, client: TeamchatClient,
+                         batch: list[ChatMessage]) -> ChatMessage | None:
+    """返回打断当前推理的下一条消息，保留它在后续积压消息之前的顺序。"""
+    for index, msg in enumerate(batch):
         if await should_respond_to_message(client, msg, AGENT_ID, AGENT_NAME):
-            return msg
+            break
         await record_messages([msg])
         _mark_read_for_msg(client, msg)
-        logger.debug(
-            f"session_worker [{session_id}] 处理期间收到群聊非@消息，"
-            f"静默入库 from={msg.from_user}"
-        )
+    else:
+        return None
+
+    pending = batch[index:]
+    process = asyncio.create_task(_run_process_with_busy(client, pending, _lang))
+    last = pending[-1]
+    try:
+        while True:
+            # 只取消等待入队的操作，不取消正在落库的非提及消息。
+            incoming = asyncio.create_task(q.get())
+            try:
+                await asyncio.wait({process, incoming}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                if not incoming.done():
+                    incoming.cancel()
+                    await asyncio.gather(incoming, return_exceptions=True)
+            if process.done():
+                await process
+                _mark_read_for_msg(client, last)
+                return None if incoming.cancelled() else incoming.result()
+
+            msg = incoming.result()
+            if await should_respond_to_message(client, msg, AGENT_ID, AGENT_NAME):
+                interrupted = process.cancel()
+                await asyncio.gather(process, return_exceptions=True)
+                if interrupted and process.cancelled():
+                    await record_messages(pending)
+                else:
+                    process.result()
+                _mark_read_for_msg(client, last)
+                return msg
+            await record_messages([msg])
+            last = msg
+    finally:
+        if not process.done():
+            process.cancel()
+            await asyncio.gather(process, return_exceptions=True)
 
 
 async def session_worker(session_id: str, q: asyncio.Queue, client: TeamchatClient) -> None:
-    """每个 session 独立的消费者，drain + cancel 模式处理消息。
-
-    - 每轮循环：取出第一条后 drain 队列中所有积压消息
-    - 群聊未@消息走 record_messages，需推理的消息合并为一次 process_messages
-    - 处理期间若有需要中断的新消息（直接消息/@mention），cancel 当前处理，回到循环顶部重新 drain
-    - 群聊非@消息不中断处理，只静默入库
-    """
-    logger.info(f"session worker 启动: {session_id}")
-
-    while True:
-        # ── 阻塞等第一条消息 ──
-        try:
-            first_msg = await q.get()
-        except asyncio.CancelledError:
-            logger.warning(f"session_worker [{session_id}] q.get() 被 cancel，退出待重建")
-            _restart_worker_if_needed(session_id, q, client)
-            return
-
-        # ── drain 队列中所有积压消息 ──
-        batch: list[ChatMessage] = [first_msg]
-        while not q.empty():
-            try:
+    first = None
+    try:
+        while True:
+            batch = [first if first is not None else await q.get()]
+            while not q.empty():
                 batch.append(q.get_nowait())
-            except asyncio.QueueEmpty:
-                break
+            async with session_lock(session_id):
+                first = await _process_batch(session_id, q, client, batch)
+    except asyncio.CancelledError:
+        _restart_worker_if_needed(session_id, q, client)
+    except Exception:
+        # 不重放已经发出的模型或工具请求，也不把写入失败标成已读。
+        logger.exception("会话处理失败 session=%s source_ids=%s", session_id, [m.id for m in batch])
 
-        try:
-            # 以第一条需要响应的消息作为分界线：
-            # - 分界线之前的未@消息：只静默写入 session history（record）
-            # - 分界线及之后的所有消息（不管是否@）：整体进行一次推理
-            # 这样保证时序正确，且 agent 能看到完整上下文
-            first_mention_idx = None
-            for i, m in enumerate(batch):
-                if await should_respond_to_message(client, m, AGENT_ID, AGENT_NAME):
-                    first_mention_idx = i
-                    break
 
-            if first_mention_idx is None:
-                # 全部是群聊未@消息，只 record
-                for m in batch:
-                    await record_messages([m])
-                # 只需对最后一条标记已读，ts 递增，前面的自然被覆盖
-                _mark_read_for_msg(client, batch[-1])
-            else:
-                # 分界线之前：record
-                for m in batch[:first_mention_idx]:
-                    await record_messages([m])
-                if first_mention_idx > 0:
-                    _mark_read_for_msg(client, batch[first_mention_idx - 1])
-
-                # 分界线及之后：整体推理
-                to_process = batch[first_mention_idx:]
-                # 消息进入处理流程，立即标记已读
-                _mark_read_for_msg(client, to_process[-1])
-
-                process_task = asyncio.create_task(
-                    _run_process_with_busy(client, to_process, _lang)
-                )
-                # 直接监听队列：有新消息入队时 _wait_for_interrupt 会完成
-                # 群聊非@消息在 _wait_for_interrupt 内部静默入库，不触发中断
-                watcher_task = asyncio.create_task(
-                    _wait_for_interrupt(session_id, q, client)
-                )
-
-                done, _pending = await asyncio.wait(
-                    {process_task, watcher_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-
-                if watcher_task in done:
-                    # 新消息到达 → cancel 当前处理
-                    process_task.cancel()
-                    await asyncio.gather(process_task, return_exceptions=True)
-                    # 被中断的消息静默写入 session 历史，确保后续推理能看到
-                    await record_messages(to_process)
-                    # 新消息放回队列，下一轮 drain 取到后正常推理
-                    q.put_nowait(watcher_task.result())
-                    logger.info(
-                        f"session_worker [{session_id}] 处理被新消息打断，"
-                        f"{len(to_process)} 条消息已写入历史，回到 drain"
-                    )
-                    continue
-                else:
-                    # 正常完成
-                    watcher_task.cancel()
-                    if process_task.exception():
-                        logger.exception(
-                            f"session_worker [{session_id}] process_messages 异常",
-                            exc_info=process_task.exception(),
-                        )
-
-        except asyncio.CancelledError:
-            if _shutting_down:
-                logger.debug(f"session_worker [{session_id}] 被 cancel（进程关闭）")
-            else:
-                logger.warning(f"session_worker [{session_id}] 被 cancel，退出待重建")
-                _restart_worker_if_needed(session_id, q, client)
-            return
-        except Exception as e:
-            logger.exception(f"session_worker [{session_id}] 未捕获异常: {e}")
+async def clear_session(session_id: str, user_id: str, client: TeamchatClient) -> bool:
+    if session_id in _clearing:
+        raise RuntimeError("会话正在清理")
+    _clearing.add(session_id)
+    try:
+        worker = get_session_task(session_id)
+        if worker and not worker.done():
+            worker.cancel()
+            done, _ = await asyncio.wait({worker}, timeout=5)
+            if not done:
+                raise TimeoutError("会话仍有在途写入，已取消清理")
+            if not worker.cancelled():
+                worker.result()
+        return await clear_history(get_db(), session_id, user_id)
+    finally:
+        _clearing.discard(session_id)
+        worker = get_session_task(session_id)
+        q = _session_queues.get(session_id)
+        if q is not None and (worker is None or worker.done()):
+            _restart_worker_if_needed(session_id, q, client)
 
 
 async def _run_process_with_busy(
@@ -282,7 +250,7 @@ async def enqueue_messages(msgs: list[ChatMessage], client: TeamchatClient) -> N
         # reset/clear 取消期间可能短暂留下 queue，但对应 worker 已经结束。
         # 入队时主动校验 worker 存活状态，避免消息进入无消费者的陈旧队列。
         worker_task = _session_tasks.get(session_id)
-        if worker_task is None or worker_task.done():
+        if session_id not in _clearing and (worker_task is None or worker_task.done()):
             logger.info(
                 "session worker 缺失或已结束，重新创建: session=%s queue_size=%s",
                 session_id,

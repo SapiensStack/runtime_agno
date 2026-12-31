@@ -67,15 +67,20 @@ def test_require_env_empty_string(monkeypatch):
 # ── test_db_url ───────────────────────────────────────────────────────────────
 
 def test_db_url_format(monkeypatch):
-    """DB_URL 拼接格式正确：postgresql://user:pass@host:port/agent_id。"""
+    """管理连接和业务连接共用 Psycopg 3，保留密码特殊字符。"""
     monkeypatch.setenv("AGNO_DB_USER",           "myuser")
-    monkeypatch.setenv("AGNO_DB_PASSWORD",        "mypass")
+    monkeypatch.setenv("AGNO_DB_PASSWORD",        "my@pass:/#%")
     monkeypatch.setenv("AGNO_DB_HOST",            "db.example.com")
     monkeypatch.setenv("AGNO_DB_PORT",            "5433")
     monkeypatch.setenv("AGNO_TEAMCHAT_AGENT_ID",  "my-agent")
 
     cfg = _reload_config(monkeypatch)
-    assert cfg.DB_URL == "postgresql://myuser:mypass@db.example.com:5433/my-agent"
+    assert cfg.DB_URL.drivername == "postgresql+psycopg"
+    assert cfg.DB_URL.username == "myuser"
+    assert cfg.DB_URL.password == "my@pass:/#%"
+    assert cfg.DB_URL.host == "db.example.com"
+    assert cfg.DB_URL.port == 5433
+    assert cfg.DB_URL.database == "my-agent"
 
 
 # ── test_learning ─────────────────────────────────────────────────────────────

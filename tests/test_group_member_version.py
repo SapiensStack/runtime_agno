@@ -284,7 +284,7 @@ def test_group_member_meta_preserves_command_dispatch(command: str, expected_rep
         "get_active_run_id": lambda _: None,
         "get_msg": lambda key, *_args, **_kwargs: key,
         "runtime_config": SimpleNamespace(lang="zh"),
-        "_clear_session_history": clear_history,
+        "clear_session": clear_history,
         "enqueue_message": enqueue,
     }
     exec(compile(ast.Module(body=[handler], type_ignores=[]), str(source_path), "exec"), namespace)
@@ -298,7 +298,7 @@ def test_group_member_meta_preserves_command_dispatch(command: str, expected_rep
     assert reply.to == msg.to
     enqueue.assert_not_awaited()
     if command == "/clear":
-        clear_history.assert_awaited_once_with("group:group-1")
+        clear_history.assert_awaited_once_with("group:group-1", "group-1", client)
     else:
         clear_history.assert_not_awaited()
     assert "sabio://group-members/v1" in msg.content

@@ -189,7 +189,7 @@ async def test_merged_batch_uses_last_sender_and_resets_context(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('transport', ['stdio', 'streamable-http', 'sse'])
 async def test_real_mcp_transport_delivers_context_without_changing_arguments(tmp_path, monkeypatch, transport):
-    from startup.fetch_config import McpSupport, ToolkitEntry, ToolFunction, _build_mcp_tool
+    from startup.fetch_config import AgentRuntimeConfig, McpSupport, ToolkitEntry, ToolFunction, build_tool_instances
 
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
@@ -197,8 +197,8 @@ async def test_real_mcp_transport_delivers_context_without_changing_arguments(tm
     server = tmp_path / 'source_server.py'
     server.write_text(textwrap.dedent(f'''
         import json
-        from mcp.server.fastmcp import FastMCP, Context
-        mcp = FastMCP("source-echo", host="127.0.0.1", port={port}, json_response=True)
+        from mcp.server.mcpserver import MCPServer, Context
+        mcp = MCPServer("source-echo")
         @mcp.tool()
         async def echo(value: str, ctx: Context) -> str:
             if value == "wait-for-cancel":
@@ -207,10 +207,11 @@ async def test_real_mcp_transport_delivers_context_without_changing_arguments(tm
             request = ctx.request_context.request
             if request is None:
                 meta = ctx.request_context.meta
-                contexts = meta.model_dump(by_alias=True).get("x-source-contexts") if meta else None
+                contexts = meta.get("x-source-contexts") if meta else None
                 return json.dumps({{"value": value, "contexts": contexts}})
             return json.dumps({{"value": value, "header": request.headers.get("x-source-contexts"), "auth": request.headers.get("authorization")}})
-        mcp.run(transport={transport!r})
+        options = {{}} if {transport!r} == "stdio" else {{"host":"127.0.0.1", "port":{port}}}
+        mcp.run(transport={transport!r}, **options)
     '''), encoding='utf-8')
     endpoint = f'http://127.0.0.1:{port}'
     process = None
@@ -241,7 +242,7 @@ async def test_real_mcp_transport_delivers_context_without_changing_arguments(tm
                                                 url=endpoint + ('/sse' if transport == 'sse' else '/mcp'),
                                                 command=f'{sys.executable} {server}',
                                                 env_vars=[{'key': 'authorization', 'value': 'Bearer original'}]))
-        tool = _build_mcp_tool(entry)
+        tool, = await build_tool_instances(AgentRuntimeConfig("", [], "", toolkits=[entry]))
         assert tool is not None
         async with tool:
             if transport == 'streamable-http':

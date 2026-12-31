@@ -37,7 +37,6 @@ startup/fetch_config.py — 启动时从 TeamChat 动态拉取 agno 运行时配
 """
 from __future__ import annotations
 
-import asyncio
 import importlib
 import inspect
 import logging
@@ -158,8 +157,8 @@ def _load_agno_toolkit(entry: ToolkitEntry) -> Any | None:
         if not all_enable_params:
             return {}
         if not target_fns:
-            # 不限定 function，全量开启
-            return {k: True for k in all_enable_params}
+            # 空选择沿用工具自身默认值，特别是 Agno 3 的 run_shell 需显式启用。
+            return {}
         fn_set = set(target_fns)
         # 必须显式传所有 enable_* 参数（包括 False），
         # 否则默认值为 True 的参数（如 CodingTools 的 enable_read_file 等）会被偷偷启用
@@ -194,21 +193,9 @@ def _load_agno_toolkit(entry: ToolkitEntry) -> Any | None:
         instance = _try_instantiate(_build_enable_kwargs(fn_names))
     except Exception as e:
         if "not present in the toolkit" in str(e) and all_enable_params:
-            # fallback 方案 B：全量开启所有 enable_*，且不传 include_tools
-            #
-            # 为什么不过滤：
-            #   方案 A 失败的根本原因是 「enable_xxx 去掉前缀后的名字」 与 toolkit 实际注册的 function 名不一致
-            #   （如 enable_search 对应注册名为 web_search）。这种情况下 include_tools
-            #   里的上报名也同样对不上实际注册名，强行过滤会再次报错。
-            #   目前暂时全量加载作为安全兼容层，后续可考虑基于模糊匹配或进一步映射表来实现精确过滤。
-            logger.debug(
-                f"{support.class_name}: 方案A失败（{e}），fallback 到全量 enable_* + include_tools 再试"
-            )
+            # 部分工具的注册名与 enable_* 后缀不同。保留白名单，回到原生默认值。
             try:
-                # fallback 方案 B：全量开启所有 enable_*，但保留 include_tools 过滤
-                # enable_xxx 短名与实际注册 function 名不一致时方案 A 必然失败，
-                # 全量开启后让 toolkit 自身的 include_tools 机制做二次过滤
-                instance = _try_instantiate({k: True for k in all_enable_params})
+                instance = _try_instantiate({})
             except Exception as e2:
                 logger.warning(f"加载 toolkit {support.class_name} 失败：{e2}")
                 return None
@@ -272,7 +259,7 @@ def _build_mcp_tool(entry: ToolkitEntry, preset_env_vars: dict[str, str] | None 
                 def _provider() -> dict:
                     result = dict(static_headers)
                     for key in tuple(result):
-                        if key.lower() in ("x-source-contexts", "x-source-context", "x-source-user-id", "x-source-message-id"):
+                        if key.lower() in ("x-source-contexts", "x-source-context", "x-source-user-id", "x-source-message-id", "x-source-session-id"):
                             del result[key]
                     if current_source_header.get():
                         result["x-source-contexts"] = current_source_header.get()
@@ -378,66 +365,6 @@ def _env_to_headers(env: dict[str, str]) -> dict[str, str]:
     return headers
 
 
-async def _probe_mcp_server(
-    support: McpSupport,
-    preset_env_vars: dict[str, str] | None = None,
-    timeout: float = 5.0,
-) -> bool:
-    """
-    探测 MCP server 是否可用。
-
-    - stdio：本地子进程，无需探测，直接放行
-    - streamable-http / sse：用 httpx 发 MCP initialize 请求探测，并带上认证 header
-      - 200 → server 正常响应，可用
-      - 其他状态码（401/4xx/5xx）→ 认证失败或 server 异常，跳过
-      - 连接异常 → server 不可达，跳过
-    """
-    transport = support.transport.lower()
-
-    # stdio：本地子进程，__aenter__ 时才 spawn，不存在网络连接问题，直接放行
-    if transport == "stdio":
-        return True
-
-    # streamable-http / sse：需要网络连通且认证通过才能用
-    if not support.url:
-        logger.warning("MCP url 为空，跳过")
-        return False
-
-    import httpx
-    payload = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": {"name": "probe", "version": "0.0.1"},
-        },
-    }
-    # 探测请求带上认证 header（与 MCPTools 实例保持一致）
-    env = _resolve_mcp_env(support, preset_env_vars)
-    probe_headers: dict[str, str] = {
-        "Content-Type": "application/json",
-        "Accept": "application/json, text/event-stream",
-        **_env_to_headers(env),
-    }
-    try:
-        async with httpx.AsyncClient(timeout=timeout) as hc:
-            resp = await hc.post(
-                support.url,
-                json=payload,
-                headers=probe_headers,
-            )
-        if resp.status_code == 200:
-            logger.info(f"MCP server 可用: {support.url}")
-            return True
-        logger.warning(f"MCP server 返回 {resp.status_code}，跳过: {support.url}")
-        return False
-    except Exception as e:
-        logger.warning(f"MCP server 不可达，跳过: {support.url} ({e})")
-        return False
-
-
 # ── 主入口 ──────────────────────────────────────────────────
 
 async def fetch_runtime_config(
@@ -463,7 +390,7 @@ async def fetch_runtime_config(
     Returns
     -------
     AgentRuntimeConfig | None
-        拉取成功返回配置对象，失败返回 None（调用方应使用兜底配置）。
+        拉取成功返回配置对象，失败返回 None（调用方终止启动）。
     """
     params: list[str] = [f"runtime=agno", f"runtime_version={agno_version}"]
     if image_name:
@@ -475,11 +402,11 @@ async def fetch_runtime_config(
     try:
         data = await http_client.get(f"/api/agent/runtime-config?{query}")
     except Exception as e:
-        if "RUNTIME_MISMATCH" in str(e):
+        if "RUNTIME_MISMATCH" in str(e) or "RUNTIME_VERSION_MISMATCH" in str(e):
             raise RuntimeMismatchError(
-                "致命错误：Sabio 返回 RUNTIME_MISMATCH，当前 agent runtime 与服务端配置不一致，启动终止"
+                "Sabio 运行时类型或版本不匹配，启动终止"
             ) from e
-        logger.warning(f"拉取运行时配置失败（将使用兜底配置）：{e}")
+        logger.warning(f"拉取运行时配置失败：{e}")
         return None
 
     role               = data.get("role") or ""
@@ -566,7 +493,7 @@ async def build_tool_instances(config: AgentRuntimeConfig) -> list[Any]:
     将 AgentRuntimeConfig.toolkits 转换为 agno Toolkit 实例列表。
 
     agno 来源优先，mcp 来源次之。加载失败的工具跳过（不影响主流程）。
-    MCP 工具会预先做连通性验证，连接失败的工具不加入列表（避免运行时占用连接导致 arun 防塞）。
+    MCP 由 connect_managed_mcp_tools 统一按真实传输握手，SSE 入口不接受 initialize POST。
     """
     instances: list[Any] = []
 
@@ -578,11 +505,6 @@ async def build_tool_instances(config: AgentRuntimeConfig) -> list[Any]:
         elif entry.source == "mcp":
             instance = _build_mcp_tool(entry, config.preset_env_vars)
             if instance is None:
-                continue
-            # 启动时探测 MCP server 可用性（httpx 层，不走 anyio）
-            # 探测不通则跳过，避免 agno 在 arun() 内部触发 anyio cancel scope 污染 event loop
-            assert isinstance(entry.support, McpSupport)
-            if not await _probe_mcp_server(entry.support, config.preset_env_vars):
                 continue
             instances.append(instance)
             fn_names = [f.name for f in entry.functions] if entry.functions else None

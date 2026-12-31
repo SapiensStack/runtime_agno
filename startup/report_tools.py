@@ -316,7 +316,7 @@ def _scan_toolkits() -> list[dict[str, Any]]:
     """扫描本地 agno 安装，返回所有内置 toolkit 及其 function 列表。
 
     扫描范围：
-      - 顶层 agno/tools/ + 子目录 mcp/、google/、models/（agno 官方内置）
+      - 顶层 agno/tools/ + 其一级工具包（含 v3 的 file 和 knowledge）
       - 本项目 tools/ 目录（自定义扩展 toolkit）
     import 失败时 fallback AST 静态扫描，并记录 missing_deps。
     """
@@ -334,7 +334,9 @@ def _scan_toolkits() -> list[dict[str, Any]]:
     tools_path = agno.tools.__path__[0]
 
     scan_targets: list[tuple[str, str]] = [("agno.tools", tools_path)]
-    for subdir in ("mcp", "google", "models"):
+    for _, subdir, is_package in pkgutil.iter_modules([tools_path]):
+        if not is_package:
+            continue
         subpath = os.path.join(tools_path, subdir)
         if os.path.isdir(subpath):
             scan_targets.append((f"agno.tools.{subdir}", subpath))
@@ -452,8 +454,8 @@ async def report_tools(http_client: Any) -> None:
         fn_count = sum(len(tk["functions"]) for tk in toolkits)
         logger.info(f"工具列表上报成功：{len(toolkits)} 个 toolkit，{fn_count} 个 function")
     except Exception as e:
-        if "RUNTIME_MISMATCH" in str(e):
+        if "RUNTIME_MISMATCH" in str(e) or "RUNTIME_VERSION_MISMATCH" in str(e):
             raise RuntimeError(
-                "致命错误：Sabio 返回 RUNTIME_MISMATCH，当前 agent runtime 与服务端配置不一致，启动终止"
+                "Sabio 运行时类型或版本不匹配，启动终止"
             ) from e
         logger.warning(f"工具列表上报失败（不影响主流程）：{e}", exc_info=True)

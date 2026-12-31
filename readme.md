@@ -12,9 +12,21 @@ Use a published container image to run an agent without downloading the SDK or b
 
 ## Requirements
 
-Use Python 3.12 or later. The image includes Node.js, Chrome for Playwright, and the Midscene CLI and SDK. Run `midscene`, `midscene-web` or `midscene-test` for visual automation and end-to-end tests.
+Use Python 3.12 or later. This release uses Agno 3.3.7, MCP 2.4.1 and FastMCP 4.2.11 for fresh deployments. Start each member with a separate empty database. Do not attach an Agno 2.x database. Leave Sabio runtime_version empty for first registration or set it to 3.3.7.
+
+MCP handshake failures stop startup. CodingTools uses framework defaults when no functions are specified. Shell execution requires explicit selection. Automatic deletion is disabled by default. Set AGNO_RUNS_TRIM_ENABLED=true to delete all but the latest 30 runs per idle session at startup and every 600 seconds (AGNO_RUNS_TRIM_KEEP and AGNO_RUNS_TRIM_INTERVAL). The /clear command clears session history and cached usage while preserving long-term memory.
+
+The image includes Node.js, Chrome for Playwright, and the Midscene CLI and SDK. Run `midscene`, `midscene-web` or `midscene-test` for visual automation and end-to-end tests.
 
 Set `MIDSCENE_MODEL_API_KEY`, `MIDSCENE_MODEL_BASE_URL`, `MIDSCENE_MODEL_NAME` and `MIDSCENE_MODEL_FAMILY` according to the selected model's documentation. Environment variables also control advanced options, separate Insight and Planning models, and debugging.
+
+## Tool results and context
+
+The runtime keeps five recent turns in context by default. Offloading and compaction are opt-in. To try offloading on a development agent, set `AGNO_OFFLOAD_TOOL_RESULTS=true` in `agent.runtime.env` and restart.
+
+- Agno stores eligible results longer than `AGNO_OFFLOAD_THRESHOLD_CHARS` (default 16000 characters) in AgentFS in the same PostgreSQL database. Allow schema and table creation. The model can use read_result and search_result. Results over 8000000 bytes or beyond the session quota may be truncated without storage. Trimming individual runs leaves payloads behind.
+- When unset, `AGNO_MAX_TOOL_CALLS_FROM_HISTORY` defaults to 2 with offloading and 0 otherwise. Remove an existing explicit 0 or set a positive value to replay recent references. Older references outside this window are not automatically retrieved.
+- `AGNO_COMPACTION_ENABLED=true` attempts recovery on context overflow. Also set a positive `AGNO_COMPACTION_AT_TOKENS` to opt into proactive compaction. The SDK then manages the window and may exceed `AGNO_NUM_HISTORY_RUNS`. Thresholds use local estimates. Summaries require additional model calls and preserve original records. A threshold alone does not enable compaction.
 
 ## Model configuration
 
@@ -97,3 +109,5 @@ pytest -v -s                  # Include console output
 ```
 
 The tests in `tests/` cover configuration, agent construction, sessions, processing, learning, trimming and OpenTelemetry.
+
+Set AGNO_TEST_POSTGRES_URL to a local PostgreSQL test server and run `python -m pytest -q`. The test account needs access to postgres and permission to create databases. The fixture creates and drops its own randomly named database. The PostgreSQL integration test skips when this variable is unset.

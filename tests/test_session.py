@@ -182,7 +182,7 @@ class TestEnqueueMessage:
             )
         )
 
-        with patch.object(session_mod, "session_worker", new=AsyncMock()):
+        with patch.object(session_mod, "session_worker", new=MagicMock()):
             with patch("asyncio.create_task") as mock_create_task:
                 mock_create_task.return_value = MagicMock()
                 await session_mod.enqueue_message(msg, client)
@@ -205,7 +205,7 @@ class TestEnqueueMessage:
 
         session_id = f"direct:{direct_msg.from_user}"
 
-        with patch.object(session_mod, "session_worker", new=AsyncMock()):
+        with patch.object(session_mod, "session_worker", new=MagicMock()):
             with patch("asyncio.create_task") as mock_create_task:
                 mock_task = MagicMock()
                 mock_create_task.return_value = mock_task
@@ -329,7 +329,7 @@ class TestSessionWorker:
 
     @pytest.mark.asyncio
     async def test_session_worker_serial(self):
-        """同 session 两条消息串行处理：msg2 等 msg1 完成后才开始。"""
+        """同一批已入队消息按原顺序合并推理。"""
         session_mod = _get_session_mod()
         client = _make_mock_client()
         q: asyncio.Queue = asyncio.Queue()
@@ -338,20 +338,14 @@ class TestSessionWorker:
         msg1 = _make_direct_msg("user-1", "msg1")
         msg2 = _make_direct_msg("user-1", "msg2")
 
-        call_count = 0
-
-        async def mock_process(c, m):
-            nonlocal call_count
-            call_count += 1
-            order.append(m.content)
-            if call_count == 2:
-                # 两条都处理完，取消 worker
-                raise asyncio.CancelledError()
+        async def mock_process(c, msgs, lang):
+            order.extend(m.content for m in msgs)
+            raise asyncio.CancelledError()
 
         await q.put(msg1)
         await q.put(msg2)
 
-        with patch.object(session_mod, "process_message", side_effect=mock_process), \
+        with patch.object(session_mod, "process_messages", side_effect=mock_process), \
              patch.object(session_mod, "_restart_worker_if_needed"):
             try:
                 await session_mod.session_worker("direct:user-1", q, client)
@@ -367,13 +361,9 @@ class TestSessionWorker:
         client = _make_mock_client()
 
         started = []
-        barrier = asyncio.Event()
 
-        async def mock_process(c, m):
-            started.append(m.from_user)
-            if len(started) == 2:
-                barrier.set()
-            await barrier.wait()
+        async def mock_process(c, msgs, lang):
+            started.append(msgs[0].from_user)
             raise asyncio.CancelledError()
 
         q1: asyncio.Queue = asyncio.Queue()
@@ -381,13 +371,13 @@ class TestSessionWorker:
         await q1.put(_make_direct_msg("user-A"))
         await q2.put(_make_direct_msg("user-B"))
 
-        with patch.object(session_mod, "process_message", side_effect=mock_process), \
+        with patch.object(session_mod, "process_messages", side_effect=mock_process), \
              patch.object(session_mod, "_restart_worker_if_needed"):
             tasks = [
                 asyncio.create_task(session_mod.session_worker("direct:user-A", q1, client)),
                 asyncio.create_task(session_mod.session_worker("direct:user-B", q2, client)),
             ]
-            await asyncio.wait(tasks, timeout=2.0)
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
 
         # 两个 session 应都启动了
         assert "user-A" in started
@@ -441,12 +431,12 @@ class TestSessionWorker:
         record_calls = []
 
         async def mock_record(msg):
-            record_calls.append(msg.id)
+            record_calls.extend(m.id for m in msg)
 
         await q.put(mention_msg)
 
         with patch.object(session_mod, "_run_process_with_busy", side_effect=mock_run_process), \
-             patch.object(session_mod, "record_group_message", side_effect=mock_record):
+             patch.object(session_mod, "record_messages", side_effect=mock_record):
             task = asyncio.create_task(session_mod.session_worker("group:group-1", q, client))
             await process_started.wait()
 
@@ -511,7 +501,7 @@ class TestSessionWorker:
         await q.put(mention_msg1)
 
         with patch.object(session_mod, "_run_process_with_busy", side_effect=mock_run_process), \
-             patch.object(session_mod, "record_group_message", new=AsyncMock()), \
+             patch.object(session_mod, "record_messages", new=AsyncMock()), \
              patch.object(session_mod, "_restart_worker_if_needed"):
             task = asyncio.create_task(session_mod.session_worker("group:group-1", q, client))
             await process_started.wait()
@@ -532,7 +522,7 @@ class TestSessionWorker:
         q: asyncio.Queue = asyncio.Queue()
         await q.put(_make_direct_msg("user-1"))
 
-        async def _raise_cancel(c, m):
+        async def _raise_cancel(c, msgs, lang):
             raise asyncio.CancelledError()
 
         restart_called = []
@@ -540,7 +530,7 @@ class TestSessionWorker:
         def mock_restart(sid, qq, cl):
             restart_called.append(sid)
 
-        with patch.object(session_mod, "process_message", side_effect=_raise_cancel), \
+        with patch.object(session_mod, "process_messages", side_effect=_raise_cancel), \
              patch.object(session_mod, "_restart_worker_if_needed", side_effect=mock_restart):
             await session_mod.session_worker("direct:user-1", q, client)
 
@@ -563,7 +553,7 @@ class TestRecordGroupMessage:
 
         with patch.object(process_mod, "get_agent", return_value=mock_agent), \
              patch.object(process_mod, "_upsert_run_to_session", new=AsyncMock()) as mock_upsert:
-            await process_mod.record_group_message(group_msg_no_mention)
+            await process_mod.record_messages([group_msg_no_mention])
 
         mock_upsert.assert_called_once()
 
@@ -582,7 +572,7 @@ class TestRecordGroupMessage:
 
         with patch.object(process_mod, "get_agent", return_value=mock_agent), \
              patch.object(process_mod, "_upsert_run_to_session", new=AsyncMock()) as mock_upsert:
-            await process_mod.record_group_message(msg)
+            await process_mod.record_messages([msg])
 
         mock_upsert.assert_called_once()
 
@@ -594,7 +584,7 @@ class TestRecordGroupMessage:
         msg = _make_group_msg(content="![](sabio://stream/v1?event=tool_call_started&runId=r1)")
 
         with patch.object(process_mod, "_upsert_run_to_session", new=AsyncMock()) as mock_upsert:
-            await process_mod.record_group_message(msg)
+            await process_mod.record_messages([msg])
 
         mock_upsert.assert_not_called()
 
@@ -606,7 +596,7 @@ class TestRecordGroupMessage:
         msg = _make_group_msg(content="![](sabio://stream/v1?event=run_started&runId=r1)")
 
         with patch.object(process_mod, "_upsert_run_to_session", new=AsyncMock()) as mock_upsert:
-            await process_mod.record_group_message(msg)
+            await process_mod.record_messages([msg])
 
         mock_upsert.assert_not_called()
 
@@ -632,6 +622,7 @@ class TestRestartWorker:
 
         assert "direct:user-1" in session_mod._session_tasks
         mock_ct.assert_called_once()
+        mock_ct.call_args.args[0].close()
 
         session_mod._session_queues.pop("direct:user-1", None)
         session_mod._session_tasks.pop("direct:user-1", None)
@@ -649,3 +640,62 @@ class TestRestartWorker:
 
         assert sid not in session_mod._session_queues
         assert sid not in session_mod._session_tasks
+
+
+async def test_failed_interrupt_record_does_not_mark_read(monkeypatch):
+    session = _get_session_mod()
+    client = _make_mock_client()
+    q = asyncio.Queue()
+    q.put_nowait(_make_direct_msg(content="interrupt"))
+    monkeypatch.setattr(session, "record_messages", AsyncMock(side_effect=RuntimeError("write failed")))
+
+    async def running(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(session, "_run_process_with_busy", running)
+    with pytest.raises(RuntimeError, match="write failed"):
+        await session._process_batch("direct:user-1", q, client, [_make_direct_msg()])
+    client.sessions.mark_read.assert_not_called()
+
+
+async def test_clear_waits_for_active_run_and_defers_new_message(monkeypatch):
+    session = _get_session_mod()
+    client = _make_mock_client()
+    sid = "direct:clear-case"
+    started, cancelled, deleting, release, done = (asyncio.Event() for _ in range(5))
+    order = []
+
+    async def process(c, msgs, lang):
+        order.append(msgs[0].content)
+        if msgs[0].content == "old":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        else:
+            done.set()
+
+    async def delete(db, session_id, user_id):
+        assert cancelled.is_set()
+        deleting.set()
+        await release.wait()
+        order.append("clear")
+        return True
+
+    monkeypatch.setattr(session, "_run_process_with_busy", process)
+    monkeypatch.setattr(session, "clear_history", delete)
+    monkeypatch.setattr(session, "get_db", MagicMock())
+    await session.enqueue_message(_make_direct_msg("clear-case", "old"), client)
+    await asyncio.wait_for(started.wait(), 2)
+    clearing = asyncio.create_task(session.clear_session(sid, "clear-case", client))
+    await asyncio.wait_for(deleting.wait(), 2)
+    await session.enqueue_message(_make_direct_msg("clear-case", "new"), client)
+    assert session.get_session_task(sid) is None
+    release.set()
+    assert await clearing
+    await asyncio.wait_for(done.wait(), 2)
+    worker = session.get_session_task(sid)
+    worker.cancel()
+    await worker
+    assert order == ["old", "clear", "new"]

@@ -1,13 +1,9 @@
 from __future__ import annotations
 
-from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import timedelta
+from contextlib import asynccontextmanager
 
 from agno.tools.mcp import MCPTools
 from opentelemetry.instrumentation.utils import suppress_instrumentation
-from mcp import ClientSession
-from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
-
 from agent.mcp_context import current_sabio_client, current_source_header, current_sources
 from agent.source_context import encode_source_contexts, fetch_source_contexts
 
@@ -58,10 +54,6 @@ class SourceMCPTools(MCPTools):
             try:
                 if self.transport in (None, "stdio"):
                     yield SourceSession(self.session, contexts)
-                elif self.transport == "streamable-http":
-                    headers = self._call_header_provider(run_context=run_context, agent=agent, team=team)
-                    async with self._streamable_http_session(headers) as session:
-                        yield session
                 else:
                     async with super().get_temporary_session_for_run(
                         run_context=run_context, agent=agent, team=team,
@@ -69,14 +61,3 @@ class SourceMCPTools(MCPTools):
                         yield session
             finally:
                 current_source_header.reset(header_token)
-
-    @asynccontextmanager
-    async def _streamable_http_session(self, headers):
-        async with AsyncExitStack() as stack:
-            client = await stack.enter_async_context(create_mcp_http_client(headers=headers))
-            streams = await stack.enter_async_context(streamable_http_client(self.url, http_client=client))
-            session = await stack.enter_async_context(ClientSession(
-                streams[0], streams[1], read_timeout_seconds=timedelta(seconds=self.timeout_seconds),
-            ))
-            await session.initialize()
-            yield session
