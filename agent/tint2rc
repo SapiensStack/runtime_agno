@@ -1,4 +1,4 @@
-# Openbox task strip and clock only. No launchers, tray or shell commands.
+# Openbox task strip, XEmbed system tray and clock.
 rounded = 0
 border_width = 0
 background_color = #151d2b 100
@@ -13,7 +13,10 @@ border_width = 0
 background_color = #2357a3 100
 background_color_hover = #2965b9 100
 
-panel_items = TC
+panel_items = TSC
+systray_padding = 6 0 6
+systray_icon_size = 24
+systray_monitor = 1
 panel_size = 100% 40
 panel_position = bottom center horizontal
 panel_layer = top

@@ -83,6 +83,8 @@ async def test_desktop_tools_require_direct_task():
         await desktop.desktop_browser("open")
     with pytest.raises(RuntimeError, match="direct task"):
         await desktop.desktop_app("list")
+    with pytest.raises(RuntimeError, match="direct task"):
+        await desktop.desktop_gui("screenshot")
 
 
 async def test_worker_timeout_does_not_grant_pending_takeover():
@@ -224,6 +226,7 @@ async def test_human_control_allows_reads_and_completion_but_never_queues_writes
     desk.mode = mode
     desk._command = AsyncMock(return_value="read")
     desk.native = AsyncMock(return_value=[])
+    desk.gui = AsyncMock(return_value="read")
     async with asyncio.timeout(1):
         for action in ("tab-list", "inspect", "snapshot", "screenshot"):
             assert await desk.execute(action, "", "") == "read"
@@ -243,6 +246,21 @@ async def test_human_control_allows_reads_and_completion_but_never_queues_writes
         for action in ("start", "stop"):
             result = await desk.dispatch("app", action=action)
             assert json.loads(result)["code"] == "DESKTOP_HUMAN_CONTROL"
+        for action in ("screenshot", "windows"):
+            assert await desk.dispatch("gui", action=action) == "read"
+        for action in (
+            "focus",
+            "move",
+            "click",
+            "scroll",
+            "drag",
+            "key",
+            "type",
+            "other",
+        ):
+            result = await desk.dispatch("gui", action=action)
+            assert json.loads(result)["code"] == "DESKTOP_HUMAN_CONTROL"
+        assert desk.gui.await_count == 2
         assert await desk.dispatch("complete") == "done"
     assert desk._command.await_count == 4 and desk.native.await_count == 2
     assert not desk.resume.is_set()
@@ -356,3 +374,109 @@ async def test_assist_cancel_during_takeover_keeps_automation_blocked():
     assert desk.resume.is_set()
     await desk.ws.inbox.put(None)
     await reader
+
+
+async def test_takeover_drains_cancelled_gui_gesture():
+    from agent.resident import ResidentDesktop
+
+    desk = ResidentDesktop()
+    desk.may_control = True
+    desk.ws = Channel()
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def gesture(request):
+        started.set()
+        await finish.wait()
+
+    desk.gui = gesture
+    reader = asyncio.create_task(desk.listen())
+    drag = asyncio.create_task(desk.dispatch("gui", action="drag"))
+    await asyncio.wait_for(started.wait(), 1)
+    drag.cancel()
+    await desk.ws.inbox.put({"op": "take", "epoch": 1})
+    await asyncio.sleep(0)
+    assert not desk.resume.is_set() and desk.ws.sent.empty()
+    assert not drag.done()
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await drag
+    assert await asyncio.wait_for(desk.ws.sent.get(), 1) == {
+        "mode": "control",
+        "epoch": 1,
+    }
+    await desk.ws.inbox.put(None)
+    await reader
+
+
+async def test_gui_screenshot_sent_to_model_as_user_image():
+    import base64
+
+    import httpx
+    from agno.agent import Agent
+    from agno.media import Image
+    from agno.models.openai import OpenAIChat
+    from agno.tools import ToolResult
+    from openai import AsyncOpenAI
+
+    from agent import desktop
+
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        message = {"role": "assistant", "content": "ok"}
+        if len(requests) == 1:
+            message["tool_calls"] = [
+                {
+                    "id": "screen",
+                    "type": "function",
+                    "function": {
+                        "name": "desktop_gui",
+                        "arguments": '{"action":"screenshot"}',
+                    },
+                }
+            ]
+        return httpx.Response(
+            200,
+            json={
+                "id": "fixture",
+                "model": "gpt-4o",
+                "object": "chat.completion",
+                "created": 1,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": message,
+                        "finish_reason": "tool_calls" if len(requests) == 1 else "stop",
+                    }
+                ],
+            },
+        )
+
+    desk = MagicMock()
+    desk.run = "direct"
+    desk.request = AsyncMock(
+        return_value=ToolResult(
+            content="Desktop PNG",
+            images=[Image(content=base64.b64decode(png), mime_type="image/png")],
+        )
+    )
+    token = desktop.current.set(desk)
+    try:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+            model = OpenAIChat(
+                id="gpt-4o", async_client=AsyncOpenAI(api_key="mock", http_client=http)
+            )
+            agent = Agent(model=model, tools=[desktop.desktop_gui], telemetry=False)
+            await agent.arun("Inspect the desktop")
+    finally:
+        desktop.current.reset(token)
+    desk.request.assert_awaited_once()
+    assert len(requests) == 2
+    last = requests[1]["messages"][-1]
+    assert last["role"] == "user"
+    assert any(
+        item.get("image_url", {}).get("url") == "data:image/png;base64," + png
+        for item in last["content"]
+    )

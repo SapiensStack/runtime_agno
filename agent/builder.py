@@ -294,6 +294,7 @@ async def init_agent(runtime_config: AgentRuntimeConfig) -> Agent:
     if DESKTOP_ENABLED:
         tools.append(desktop.desktop_browser)
         tools.append(desktop.desktop_app)
+        tools.append(desktop.desktop_gui)
 
     # 用 agno 原生 Skills 机制加载技能：
     # 启动时只把 name+description 注入 system prompt，完整 instructions 按需懒加载

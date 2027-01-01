@@ -56,7 +56,7 @@ class ResidentClient:
                 raise RuntimeError(response["error"])
             if "png" in response:
                 return ToolResult(
-                    content="Current browser viewport",
+                    content=response["content"],
                     images=[
                         Image(
                             content=base64.b64decode(response["png"], validate=True),

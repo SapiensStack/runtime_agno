@@ -124,6 +124,7 @@ RUN tini --version && \
     midscene --version && \
     midscene-web --version && \
     command -v openbox && command -v tint2 && command -v xdotool && command -v Xvfb && command -v xauth && command -v x11vnc && \
+    python -I -c "from Xlib import display; from PIL import Image" && \
     node --check agent/desktop.cjs && \
     command -v midscene-test && \
     pm2 --version

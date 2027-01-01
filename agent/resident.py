@@ -13,6 +13,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
+from agno.media import Image
 from agno.tools import ToolResult
 from websockets.asyncio.server import unix_serve
 from websockets.exceptions import ConnectionClosed, WebSocketException
@@ -251,14 +252,46 @@ class ResidentDesktop(Desktop):
             return result
         raise ValueError("Unknown application action")
 
+    async def gui(self, request):
+        payload = {
+            "request": request,
+            "generation": self.generation,
+            "panel_pid": self.panel.pid,
+            "apps": {
+                p.pid: key for key, p in self.apps.items() if p.returncode is None
+            },
+        }
+        process = await self.spawn(
+            sys.executable,
+            "-I",
+            str(Path(__file__).with_name("desktop_gui.py")),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        try:
+            async with asyncio.timeout(6):
+                output, _ = await process.communicate(json.dumps(payload).encode())
+        finally:
+            await terminate(process)
+        if process.returncode or not output:
+            raise RuntimeError("Desktop GUI helper failed")
+        if output.startswith(b"\x89PNG"):
+            x, y = request.get("x") or 0, request.get("y") or 0
+            return ToolResult(
+                content=f"Desktop PNG, absolute origin ({x}, {y}), 1 pixel per coordinate",
+                images=[Image(content=output, mime_type="image/png")],
+            )
+        return output.decode().strip()
+
     async def dispatch(self, op, **data):
         if op == "browser":
             return await self.execute(**data)
         if op == "complete":
             return "done"
-        if op != "app":
+        if op not in ("app", "gui"):
             raise ValueError("Unknown desktop request")
-        write = data.get("action") not in ("list", "status")
+        reads = ("list", "status") if op == "app" else ("windows", "screenshot")
+        write = data.get("action") not in reads
         generation = self.generation
         if write and not self.resume.is_set():
             return HUMAN_CONTROL
@@ -270,6 +303,15 @@ class ResidentDesktop(Desktop):
                     {"error": "Control changed. Recheck the application list."}
                 )
             try:
+                if op == "gui":
+                    # Drain a dispatched gesture before allowing a takeover, even
+                    # when the chat run that initiated it has been cancelled.
+                    command = asyncio.create_task(self.gui(data))
+                    try:
+                        return await asyncio.shield(command)
+                    except asyncio.CancelledError:
+                        await command
+                        raise
                 return json.dumps(await self.native(**data))
             except (ValueError, OSError) as exc:
                 return json.dumps({"error": str(exc)})
@@ -322,7 +364,8 @@ class ResidentDesktop(Desktop):
                     result = operation.result()
                     if isinstance(result, ToolResult):
                         response = {
-                            "png": base64.b64encode(result.images[0].content).decode()
+                            "content": result.content,
+                            "png": base64.b64encode(result.images[0].content).decode(),
                         }
                     else:
                         response = {"result": result}
