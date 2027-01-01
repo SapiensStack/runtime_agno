@@ -150,3 +150,13 @@ if "AGNO_COMPACTION_AT_TOKENS" in os.environ:
     COMPACTION_AT_TOKENS = int(os.environ["AGNO_COMPACTION_AT_TOKENS"])
     if COMPACTION_AT_TOKENS < 1:
         raise ValueError("AGNO_COMPACTION_AT_TOKENS 必须为正整数")
+
+DESKTOP_ENABLED = _context_flag("AGNO_DESKTOP_ENABLED")
+NOVNC_ENABLED = _context_flag("AGNO_NOVNC_ENABLED")
+DESKTOP_WIDTH = int(os.getenv("AGNO_DESKTOP_WIDTH", "1920"))
+DESKTOP_HEIGHT = int(os.getenv("AGNO_DESKTOP_HEIGHT", "1080"))
+DESKTOP_ORIGINS = os.getenv("AGNO_DESKTOP_ORIGINS", "").strip()
+if NOVNC_ENABLED and not DESKTOP_ENABLED:
+    raise ValueError("AGNO_NOVNC_ENABLED requires AGNO_DESKTOP_ENABLED")
+if DESKTOP_ENABLED and not (640 <= DESKTOP_WIDTH <= 3840 and 480 <= DESKTOP_HEIGHT <= 2160):
+    raise ValueError("Configure a valid desktop resolution")

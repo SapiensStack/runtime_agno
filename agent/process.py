@@ -63,7 +63,8 @@ from sabio_client_sdk import (
     strip_sabio_meta,
 )
 
-from config import AGENT_ID, AGENT_NAME, API_TOKEN, SERVER_URL
+from agent import desktop
+from config import AGENT_ID, AGENT_NAME, API_TOKEN, SERVER_URL, DESKTOP_ENABLED
 from agent.builder import get_agent, get_base_additional_context
 from i18n.messages import get_msg
 from agent.learning import enqueue_learning, is_enabled as learning_is_enabled, build_context as learning_build_context
@@ -579,6 +580,8 @@ async def process_messages(client: TeamchatClient, msgs: list[ChatMessage], lang
         {last_msg.from_user: last_msg.id} if last_msg.from_user and last_msg.from_user != "system" else {}
     )
     _client_token = current_sabio_client.set(client)
+    desk = desktop.ResidentClient(last_msg.id, last_msg.from_user) if DESKTOP_ENABLED and last_msg.is_direct() else None
+    desktop_token = desktop.current.set(desk)
     temporary_media_paths: set[str] = set()
     try:
         # session_id 设计：私聊以用户 id 隔离，群聊以群组 id 隔离
@@ -728,6 +731,8 @@ async def process_messages(client: TeamchatClient, msgs: list[ChatMessage], lang
                         StreamEventType.RUN_STARTED,
                         {"model": event.model, "model_provider": event.model_provider},
                     )
+                    if desk:
+                        desk.run = run_id
             elif isinstance(event, RunContentEvent):
                 delta = str(event.content or "")
                 r_delta = str(event.reasoning_content or "")
@@ -779,6 +784,8 @@ async def process_messages(client: TeamchatClient, msgs: list[ChatMessage], lang
                         },
                     )
             elif isinstance(event, RunCompletedEvent):
+                if desk and desk.active:
+                    await desk.complete()
                 run_ended = True
                 run_usage = cache_session_usage(session_id, event.metrics)
                 if run_usage is not None:
@@ -909,6 +916,9 @@ async def process_messages(client: TeamchatClient, msgs: list[ChatMessage], lang
             SendMessageOptions(kind=last_msg.kind, to=reply_to, content=get_msg("error_occurred", lang, error=e), source_message_id=last_msg.id)
         )
     finally:
+        desktop.current.reset(desktop_token)
+        if desk:
+            await desk.close()
         _current_session_id.reset(_ctx_token)
         current_sources.reset(_source_token)
         current_sabio_client.reset(_client_token)

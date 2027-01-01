@@ -19,6 +19,13 @@ fi
 # LOG_FILE="${AGNO_LOG_FILE:-/workspace/agno-agent.log}"
 # exec python agno_agent.py > "$LOG_FILE" 2>&1
 echo "启动 agno-agent..."
+# tini -g 将信号发给整个进程组。Bash 在前台 Python 退出后执行 trap，避免提前结束容器。
+trap "exit 143" TERM
+trap "exit 130" INT
+# 常驻模式由容器级进程管理桌面，退出码 75 仅重启 Agent。
+if [[ "${AGNO_DESKTOP_ENABLED,,}" =~ ^[[:space:]]*(true|yes|1)[[:space:]]*$ ]]; then
+  exec python -m agent.resident
+fi
 while true; do
   python agno_agent.py
   EXIT_CODE=$?

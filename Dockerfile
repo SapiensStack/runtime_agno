@@ -16,7 +16,12 @@ RUN apt-get update && \
         wget \
         build-essential \
         psmisc \
+        tini \
         ca-certificates \
+        xvfb x11vnc xauth \
+        openbox tint2 dbus-x11 xdotool x11-utils \
+        libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+        libxcb-render-util0 libxcb-xkb1 libxkbcommon-x11-0 \
         fonts-noto-cjk \
         gnupg \
         pkg-config \
@@ -36,6 +41,8 @@ RUN apt-get update && \
         tzdata && \
     rm -rf /var/lib/apt/lists/*
 
+RUN install -d -m 1777 /tmp/.X11-unix && useradd -r -M -s /usr/sbin/nologin sabio-browser
+
 # 安装 Node.js 22.x
 RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
     apt-get update && \
@@ -47,9 +54,9 @@ RUN npm install -g pnpm pm2
 
 # 安装 playwright-cli、Playwright 测试包、Midscene 视觉自动化工具、LarkSuite CLI 及 Chrome 浏览器（供 E2E 测试 Agent 使用）
 RUN npm install -g \
-        @playwright/cli@latest \
-        playwright@latest \
-        @playwright/test@latest \
+        @playwright/cli@0.1.27 \
+        playwright@1.66.1 \
+        @playwright/test@1.66.1 \
         puppeteer@24.6.0 \
         @midscene/cli@1.12.2 \
         @midscene/web@1.12.2 \
@@ -109,13 +116,17 @@ COPY . .
 RUN chmod +x /app/start.sh
 
 # 验证环境（可选）
-RUN python --version && \
+RUN tini --version && \
+    python --version && \
     node --version && \
     npm --version && \
     pnpm --version && \
     midscene --version && \
     midscene-web --version && \
+    command -v openbox && command -v tint2 && command -v xdotool && command -v Xvfb && command -v xauth && command -v x11vnc && \
+    node --check agent/desktop.cjs && \
     command -v midscene-test && \
     pm2 --version
 
-ENTRYPOINT ["/app/start.sh"]
+# 向 start.sh 和同组的 Python 进程转发停止信号，并回收孤儿进程。
+ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/app/start.sh"]

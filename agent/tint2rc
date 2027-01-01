@@ -1,0 +1,51 @@
+# Openbox task strip and clock only. No launchers, tray or shell commands.
+rounded = 0
+border_width = 0
+background_color = #151d2b 100
+
+rounded = 5
+border_width = 0
+background_color = #293548 100
+background_color_hover = #374960 100
+
+rounded = 5
+border_width = 0
+background_color = #2357a3 100
+background_color_hover = #2965b9 100
+
+panel_items = TC
+panel_size = 100% 40
+panel_position = bottom center horizontal
+panel_layer = top
+panel_padding = 6 4 6
+panel_background_id = 1
+panel_window_name = tint2
+strut_policy = follow_size
+wm_menu = 0
+mouse_effects = 1
+
+taskbar_mode = single_desktop
+taskbar_padding = 0 0 4
+taskbar_name = 0
+task_align = left
+task_maximum_size = 230 32
+task_padding = 8 4 7
+task_icon = 1
+task_text = 1
+task_centered = 0
+task_font = Sans 10
+task_font_color = #ffffff 100
+task_iconified_font_color = #a6b8cf 100
+task_background_id = 2
+task_active_background_id = 3
+task_iconified_background_id = 2
+mouse_left = toggle_iconify
+mouse_middle = none
+mouse_right = none
+mouse_scroll_up = none
+mouse_scroll_down = none
+
+time1_format = %H:%M
+time1_font = Sans Bold 11
+clock_font_color = #e6edf7 100
+clock_padding = 12 0

@@ -25,7 +25,9 @@ from agno.skills.loaders.local import LocalSkills
 from agno.tools.mcp import MCPTools
 from sqlalchemy.engine import URL
 
+from agent import desktop
 from config import (
+    DESKTOP_ENABLED,
     AGENT_ID,
     AGENT_NAME,
     API_KEY,
@@ -288,6 +290,10 @@ async def init_agent(runtime_config: AgentRuntimeConfig) -> Agent:
     # 保存基础值，process_message 每次 arun 前会在此基础上动态追加 learning context
     _agent_base_additional_context = additional_context
     tools              = await build_tool_instances(runtime_config)
+
+    if DESKTOP_ENABLED:
+        tools.append(desktop.desktop_browser)
+        tools.append(desktop.desktop_app)
 
     # 用 agno 原生 Skills 机制加载技能：
     # 启动时只把 name+description 注入 system prompt，完整 instructions 按需懒加载
